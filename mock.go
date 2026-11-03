@@ -204,8 +204,9 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	testOver = m.testOver.Load()
 	if !pastDeadline && !testOver {
 		m.addEventLocked(dc)
-		// The cleanup holds only the ref, which cancel clears, so a done context is not kept
-		// reachable until the test ends.
+		// Each context registers its own cleanup so it is canceled before cleanups registered
+		// before it run (see ErrMockClockTestEnded). The cleanup holds only the ref, which cancel
+		// clears, so a done context is not kept reachable until the test ends.
 		ref := dc.testEndRef
 		m.tb.Cleanup(func() {
 			m.mu.Lock()
