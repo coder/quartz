@@ -204,7 +204,6 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	testOver = m.testOver.Load()
 	if !pastDeadline && !testOver {
 		m.addEventLocked(dc)
-		m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
 	}
 	close(call.complete)
 	m.mu.Unlock()
@@ -213,17 +212,23 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 
 // checkDoneContexts cancels contexts whose parents are done so they do not block Advance or Peek.
 func (m *Mock) checkDoneContexts() {
+	for _, dc := range m.liveContexts() {
+		dc.checkParent()
+	}
+}
+
+// liveContexts returns the contexts that are not done. Each one is an event in m.all from when
+// newMockCtx returns it until cancel removes it.
+func (m *Mock) liveContexts() []*mockDeadlineCtx {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	var ctxs []*mockDeadlineCtx
 	for _, e := range m.all {
 		if dc, ok := e.(*mockDeadlineCtx); ok {
 			ctxs = append(ctxs, dc)
 		}
 	}
-	m.mu.Unlock()
-	for _, dc := range ctxs {
-		dc.checkParent()
-	}
+	return ctxs
 }
 
 // warnForeignDeadlineRead logs one warning per Mock via m.tb (bypassing WithLogger) on the first
@@ -616,6 +621,11 @@ func NewMock(tb TestingT) *Mock {
 		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
+		// One cleanup for all contexts, rather than one per context, so a done context is not kept
+		// reachable until the test ends.
+		for _, dc := range m.liveContexts() {
+			dc.cancel(context.Canceled, ErrMockClockTestEnded)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.testOver.Store(true)

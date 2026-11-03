@@ -8,11 +8,11 @@ import (
 	"time"
 )
 
-// ErrMockClockTestEnded is the context.Cause of a mock context that was still live when the test
-// ended; its Err is context.Canceled. Each context is canceled by a cleanup registered when the
-// context was created, so it is still live in cleanups registered after that, which run first. A
-// context created after the cleanup registered by NewMock has run, in a cleanup registered before
-// NewMock or by a goroutine that outlived the test, is returned already canceled with this cause.
+// ErrMockClockTestEnded is used as the cancellation cause when test cleanup cancels a context that
+// was not canceled by its caller.
+//
+// The cleanup that NewMock registers cancels these contexts. Cleanups run in last added, first
+// called order, so cleanups registered after NewMock still see them live.
 var ErrMockClockTestEnded = errors.New("quartz: mock clock test ended")
 
 // mockDeadlineCtx is the internal mock-clock context and scheduled event. It is wrapped in a stdlib
