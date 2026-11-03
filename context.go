@@ -20,6 +20,7 @@ var ErrMockClockTestEnded = errors.New("quartz: mock clock test ended")
 type mockDeadlineCtx struct {
 	mock   *Mock
 	parent context.Context
+	src    eventSource
 
 	// causeCtx stores the cancellation cause so context.Cause finds it via Value(&cancelCtxKey).
 	// Done must not return causeCtx.Done: stdlib would then attach cancelCtx to causeCtx and report
@@ -213,6 +214,10 @@ func (dc *mockDeadlineCtx) Err() error {
 
 func (dc *mockDeadlineCtx) next() time.Time {
 	return dc.deadline
+}
+
+func (dc *mockDeadlineCtx) describe() string {
+	return dc.src.describe("mock context")
 }
 
 func (dc *mockDeadlineCtx) fire(_ time.Time) {

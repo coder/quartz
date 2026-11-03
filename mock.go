@@ -48,6 +48,20 @@ type Mock struct {
 type event interface {
 	next() time.Time
 	fire(t time.Time)
+	// describe names the event for failure messages.
+	describe() string
+}
+
+// eventSource is the Clock call that created an event.
+type eventSource struct {
+	fn   clockFunction
+	tags []string
+}
+
+// describe formats the call like Trap.String, so the user can find the call or trap it by function
+// and tags.
+func (s eventSource) describe(kind string) string {
+	return fmt.Sprintf("%s from %s(..., %v)", kind, s.fn, s.tags)
 }
 
 func (m *Mock) TickerFunc(ctx context.Context, d time.Duration, f func() error, tags ...string) Waiter {
@@ -66,6 +80,7 @@ func (m *Mock) TickerFunc(ctx context.Context, d time.Duration, f func() error, 
 		nxt:  m.cur.Add(d),
 		mock: m,
 		cond: sync.NewCond(&m.mu),
+		src:  eventSource{fn: c.fn, tags: c.Tags},
 	}
 	m.all = append(m.all, t)
 	m.recomputeNextLocked()
@@ -85,7 +100,7 @@ func (m *Mock) NewTicker(d time.Duration, tags ...string) *Ticker {
 	c := newCall(clockFunctionNewTicker, tags, withDuration(d))
 	m.matchCallLocked(c)
 	defer close(c.complete)
-	return newMockTickerLocked(m, d)
+	return newMockTickerLocked(m, d, eventSource{fn: c.fn, tags: c.Tags})
 }
 
 func (m *Mock) NewTimer(d time.Duration, tags ...string) *Timer {
@@ -100,6 +115,7 @@ func (m *Mock) NewTimer(d time.Duration, tags ...string) *Timer {
 		c:    ch,
 		nxt:  m.cur.Add(d),
 		mock: m,
+		src:  eventSource{fn: c.fn, tags: c.Tags},
 	}
 	if d <= 0 {
 		// zero or negative duration timer means we should immediately fire
@@ -121,6 +137,7 @@ func (m *Mock) AfterFunc(d time.Duration, f func(), tags ...string) *Timer {
 		nxt:  m.cur.Add(d),
 		fn:   f,
 		mock: m,
+		src:  eventSource{fn: c.fn, tags: c.Tags},
 	}
 	if d <= 0 {
 		// zero or negative duration timer means we should immediately fire
@@ -196,6 +213,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked func() time.Time) (pastDeadline, testOver bool) {
 	m.mu.Lock()
 	m.matchCallLocked(call)
+	dc.src = eventSource{fn: call.fn, tags: call.Tags}
 	dc.deadline = deadlineLocked()
 	pastDeadline = !dc.deadline.After(m.cur)
 	// After NewMock's cleanup has run, a Cleanup registered now may never run, so start cancels dc
@@ -278,6 +296,15 @@ func (m *Mock) recomputeNextLocked() {
 	}
 	m.nextTime = best
 	m.nextEvents = events
+}
+
+// describeNextEventsLocked lists the events scheduled at nextTime for failure messages.
+func (m *Mock) describeNextEventsLocked() string {
+	descs := make([]string, 0, len(m.nextEvents))
+	for _, e := range m.nextEvents {
+		descs = append(descs, e.describe())
+	}
+	return strings.Join(descs, ", ")
 }
 
 func (m *Mock) removeTimer(t *Timer) {
@@ -387,8 +414,8 @@ func (m *Mock) Advance(d time.Duration) AdvanceWaiter {
 		return w
 	}
 	if fin.After(m.nextTime) {
-		m.tb.Errorf("cannot advance %s which is beyond next timer/ticker event in %s",
-			d.String(), m.nextTime.Sub(m.cur))
+		m.tb.Errorf("cannot advance %s which is beyond next event in %s: %s",
+			d.String(), m.nextTime.Sub(m.cur), m.describeNextEventsLocked())
 		m.mu.Unlock()
 		close(w.ch)
 		return w
@@ -434,7 +461,8 @@ func (m *Mock) Set(t time.Time) AdvanceWaiter {
 		defer m.mu.Unlock()
 		// past
 		if !m.nextTime.IsZero() {
-			m.tb.Error("Set mock clock to the past after timers/tickers started")
+			m.tb.Errorf("Set mock clock to the past while events are scheduled, next at %s: %s",
+				m.nextTime, m.describeNextEventsLocked())
 		}
 		m.cur = t
 		return w
@@ -450,8 +478,8 @@ func (m *Mock) Set(t time.Time) AdvanceWaiter {
 	if t.After(m.nextTime) {
 		defer close(w.ch)
 		defer m.mu.Unlock()
-		m.tb.Errorf("cannot Set time to %s which is beyond next timer/ticker event at %s",
-			t.String(), m.nextTime)
+		m.tb.Errorf("cannot Set time to %s which is beyond next event at %s: %s",
+			t.String(), m.nextTime, m.describeNextEventsLocked())
 		return w
 	}
 
@@ -474,7 +502,7 @@ func (m *Mock) AdvanceNext() (time.Duration, AdvanceWaiter) {
 	if m.nextTime.IsZero() {
 		defer close(w.ch)
 		defer m.mu.Unlock()
-		m.tb.Error("cannot AdvanceNext because there are no timers or tickers running")
+		m.tb.Error("cannot AdvanceNext because no timers, tickers, or mock contexts are scheduled")
 		return 0, w
 	}
 	d := m.nextTime.Sub(m.cur)
@@ -641,10 +669,16 @@ type mockTickerFunc struct {
 	done bool
 	// err holds the error when the ticker exits
 	err error
+
+	src eventSource
 }
 
 func (m *mockTickerFunc) next() time.Time {
 	return m.nxt
+}
+
+func (m *mockTickerFunc) describe() string {
+	return m.src.describe("ticker")
 }
 
 func (m *mockTickerFunc) fire(_ time.Time) {
