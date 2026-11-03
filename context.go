@@ -11,8 +11,8 @@ import (
 // ErrMockClockTestEnded is used as the cancellation cause when test cleanup cancels a context that
 // was not canceled by its caller.
 //
-// The cleanup that NewMock registers cancels these contexts. Cleanups run in last added, first
-// called order, so cleanups registered after NewMock still see them live.
+// Each context registers its cleanup when it is created. Cleanups run in last added, first called
+// order, so the context is canceled before cleanups registered before its creation run.
 var ErrMockClockTestEnded = errors.New("quartz: mock clock test ended")
 
 // mockDeadlineCtx is the internal mock-clock context and scheduled event. It is wrapped in a stdlib
@@ -34,17 +34,22 @@ type mockDeadlineCtx struct {
 
 	// cancelOnce runs cancelTree's work once; concurrent callers wait for it.
 	cancelOnce sync.Once
-	// Guarded by mock.mu. err is set before done closes and read without mock.mu after.
+	// Guarded by mock.mu, as is testEndRef.dc. err is set before done closes and read without
+	// mock.mu after.
 	err        error
 	done       chan struct{}
 	children   []*mockDeadlineCtx
 	stopParent func()
+	testEndRef *mockDeadlineCtxRef
 }
+
+// mockDeadlineCtxRef refers to a mock context until cancel clears it.
+type mockDeadlineCtxRef struct{ dc *mockDeadlineCtx }
 
 func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadlineCtx {
 	// Detach causeCtx from parent's cancellation so only cancel() sets the cause.
 	causeCtx, causeCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	return &mockDeadlineCtx{
+	dc := &mockDeadlineCtx{
 		parent:      parent,
 		causeCtx:    causeCtx,
 		causeCancel: causeCancel,
@@ -52,6 +57,8 @@ func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadl
 		mock:        m,
 		done:        make(chan struct{}),
 	}
+	dc.testEndRef = &mockDeadlineCtxRef{dc: dc}
+	return dc
 }
 
 func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
@@ -254,6 +261,7 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func()) {
 		}
 		dc.mock.mu.Lock()
 		dc.err = err
+		dc.testEndRef.dc = nil
 		dc.mock.removeEventLocked(dc)
 		dc.causeCancel(cause)
 		close(dc.done)
