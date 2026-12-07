@@ -375,7 +375,8 @@ timeout. Keep mock contexts inside the code under test, and compare their deadli
 
 The `*Mock` logs a warning the first time a context's deadline is read from a package other than the
 ones that called `NewMock` and created the context. An external test package `foo_test` counts as
-`foo`.
+`foo`. The warning is only a log line, and it also appears when such code only checks `ok` or
+correctly uses `clock.Until(deadline)`.
 
 ## Recommended Patterns
 
