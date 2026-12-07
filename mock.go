@@ -202,6 +202,8 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// inner holds values and the cancellation cause. It does not inherit parent's cancellation, so
 	// only cancel() decides which error and cause the context reports.
 	inner, innerCancel := context.WithCancelCause(context.WithoutCancel(parent))
+	// c keeps call for its deadline warning, so it must not share the caller's variadic tags.
+	call.Tags = slices.Clone(call.Tags)
 	creator := callerFunc(1)
 	c := &mockCtx{
 		parent:      parent,

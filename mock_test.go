@@ -882,6 +882,20 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		}
 	})
 
+	t.Run("TagsReusedByCaller", func(t *testing.T) {
+		t.Parallel()
+		tb := &recordingTB{TB: t}
+		mClock := quartz.NewMock(tb).WithLogger(quartz.NoOpLogger)
+		tags := []string{"original"}
+		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour), tags...)
+		defer cancel()
+		tags[0] = "reused"
+		otherpkg.ReadDeadline(ctx)
+		if warnings := tb.deadlineWarnings(); len(warnings) != 1 || !strings.Contains(warnings[0], "[original]") {
+			t.Fatalf("expected one warning with the tags at creation, got %q", warnings)
+		}
+	})
+
 	t.Run("ReadAfterTestEnded", func(t *testing.T) {
 		t.Parallel()
 		var tb *recordingTB
