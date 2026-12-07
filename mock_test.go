@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/coder/quartz"
 	"github.com/coder/quartz/testdata/otherpkg"
-	otherpkgtest "github.com/coder/quartz/testdata/otherpkg_test"
 )
 
 func TestTimer_NegativeDuration(t *testing.T) {
@@ -755,201 +755,106 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 func TestWithDeadline_Deadline(t *testing.T) {
 	t.Parallel()
 
-	// Rows vary which package calls NewMock, creates the context, and reads its deadline: this
-	// package, otherpkg, or otherpkg_test, whose functions are named like those of otherpkg's
-	// external test package. A read warns only from a package that did neither of the others.
-	direct := func(ctx context.Context) (context.Context, context.CancelFunc) { return ctx, func() {} }
-	withValue := func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return context.WithValue(ctx, ctxKey{}, "v"), func() {}
-	}
-	withoutCancel := func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return context.WithoutCancel(ctx), func() {}
-	}
-	withCancelOverWithoutCancel := func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return context.WithCancel(context.WithoutCancel(ctx))
-	}
-	forwarder := func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return otherpkg.Forwarder{Parent: ctx}, func() {}
-	}
+	// Each row runs a test that calls NewMock through newMock and reads the deadline of the context
+	// from withDeadline twice through read. A read from a package other than the one that called
+	// NewMock, its _test pair, and quartz is logged once, when the test ends.
 	tests := []struct {
-		name         string
-		newMock      func(quartz.TestingT) *quartz.Mock
-		withDeadline func(quartz.Clock, time.Time) (context.Context, context.CancelFunc)
-		readDeadline func(context.Context) (time.Time, bool)
-		// wantReader is the function that the warning names, or empty if no read may warn. wantVia
-		// is the start of the name of the function in mock_test.go that the warning says reached
-		// the reader, or empty if it must name none.
-		wantReader, wantVia string
+		name    string
+		newMock func(quartz.TestingT) *quartz.Mock
+		// withDeadline returns a context whose deadline is want.
+		withDeadline func(clock quartz.Clock, want time.Time) (context.Context, context.CancelFunc)
+		read         func(context.Context) (time.Time, bool)
+		// wantReader is the function that the warning names, or empty if nothing may be logged.
+		wantReader string
 	}{
-		{"SamePackage", quartz.NewMock, withDeadline, readDeadline, "", ""},
-		{"NewMockPackage", quartz.NewMock, otherpkg.WithDeadline, readDeadline, "", ""},
-		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
-		{"NewMockExternalTestPackage", otherpkgtest.NewMock, withDeadline, otherpkg.ReadDeadline, "", ""},
-		{"ContextExternalTestPackage", quartz.NewMock, otherpkgtest.WithDeadline, otherpkg.ReadDeadline, "", ""},
-		// A parent's earlier deadline is reported, as context.WithDeadline does, unless a layer
-		// such as context.WithoutCancel hides it.
-		{"EarlierMockParent", quartz.NewMock, underMockParent(withDeadlineUnder, direct, 0, time.Hour), readDeadline, "", ""},
+		{"TestPackage", quartz.NewMock, withDeadline, readDeadline, ""},
+		// Reads from package quartz are always allowed, so the pairing shows with NewMock called
+		// from quartz, the package under test, and the read from this package.
+		{"PackageUnderTest", quartz.NewMockFromQuartz, withDeadline, readDeadline, ""},
 		{
-			name: "EarlierMockParentThroughWithValue", newMock: quartz.NewMock,
-			withDeadline: underMockParent(withDeadlineUnder, withValue, 0, time.Hour),
-			readDeadline: readDeadline,
+			"OtherPackage", quartz.NewMock, withDeadline, otherpkg.ReadDeadline,
+			"github.com/coder/quartz/testdata/otherpkg.ReadDeadline",
 		},
 		{
-			name: "EarlierMockParentThroughWithoutCancel", newMock: quartz.NewMock,
-			withDeadline: underMockParent(withDeadlineUnder, withoutCancel, -time.Minute, 0),
-			readDeadline: readDeadline,
+			"ContextPackage", quartz.NewMock, withDeadline, readThroughWithTimeout,
+			"context.WithDeadlineCause",
+		},
+		// A parent's earlier deadline is reported, as context.WithDeadline does. The Mock reads it
+		// from package quartz, which must not be logged when another package called NewMock.
+		{"EarlierParent", quartz.NewMock, underEarlierParent, readDeadline, ""},
+		{
+			"EarlierParentNewMockInOtherPackage", otherpkg.NewMock, underEarlierParent,
+			otherpkg.ReadDeadline, "",
 		},
 		{
-			name: "EarlierMockParentThroughWithCancelOverWithoutCancel", newMock: quartz.NewMock,
-			withDeadline: underMockParent(withDeadlineUnder, withCancelOverWithoutCancel, -time.Minute, 0),
-			readDeadline: readDeadline,
-		},
-		// The Mock reads the parent's deadline from package quartz, which must not warn.
-		{
-			name: "EarlierMockParentInOtherPackage", newMock: otherpkg.NewMock,
-			withDeadline: underMockParent(otherpkg.WithDeadlineUnder, direct, 0, time.Hour),
-			readDeadline: otherpkg.ReadDeadline,
-		},
-		// Also not through a forwarding Deadline method in another package, which is the reader.
-		{
-			name: "EarlierMockParentThroughForwarderInOtherPackage", newMock: quartz.NewMock,
-			withDeadline: underMockParent(withDeadlineUnder, forwarder, 0, time.Hour),
-			readDeadline: readDeadline,
-		},
-		{
-			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
-			readDeadline: otherpkg.ReadDeadline,
-			wantReader:   "github.com/coder/quartz/testdata/otherpkg.ReadDeadline",
-			wantVia:      "github.com/coder/quartz_test.TestWithDeadline_Deadline.",
-		},
-		{
-			name: "MockAndContextFromOtherPackage", newMock: otherpkg.NewMock,
-			withDeadline: otherpkg.WithDeadline, readDeadline: readDeadline,
-			wantReader: "github.com/coder/quartz_test.readDeadline",
+			"EarlierParentWithoutCancel", quartz.NewMock, underEarlierParentWithoutCancel,
+			readDeadline, "",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tb := &recordingTB{TB: t}
-			mClock := tt.newMock(tb).WithLogger(quartz.NoOpLogger)
-			want := mClock.Now().Add(time.Hour)
-			ctx, cancel := tt.withDeadline(mClock, want)
-			defer cancel()
+			var tb *recordingTB
+			var want time.Time
+			t.Run("Test", func(t *testing.T) {
+				tb = &recordingTB{TB: t}
+				mClock := tt.newMock(tb).WithLogger(quartz.NoOpLogger)
+				want = mClock.Now().Add(time.Hour)
+				ctx, cancel := tt.withDeadline(mClock, want)
+				defer cancel()
 
-			for i := 0; i < 2; i++ {
-				got, ok := tt.readDeadline(ctx)
-				if !ok || !got.Equal(want) {
-					t.Fatalf("expected deadline %s, got %s, %v", want, got, ok)
+				for i := 0; i < 2; i++ {
+					got, ok := tt.read(ctx)
+					if !ok || !got.Equal(want) {
+						t.Fatalf("expected deadline %s, got %s, %v", want, got, ok)
+					}
 				}
-			}
-			warnings := tb.deadlineWarnings()
+				if logged := tb.logged(); len(logged) > 0 {
+					t.Fatalf("expected nothing logged before the test ended, got %q", logged)
+				}
+			})
+
+			logged := tb.logged()
 			if tt.wantReader == "" {
-				if len(warnings) > 0 {
-					t.Fatalf("expected no warning, got %q", warnings)
+				if len(logged) > 0 {
+					t.Fatalf("expected nothing logged, got %q", logged)
 				}
 				return
 			}
-			start := "^Mock Clock - " + regexp.QuoteMeta(tt.wantReader)
-			if tt.wantVia != "" {
-				start += ", reached through " + regexp.QuoteMeta(tt.wantVia) + `\S* \(mock_test\.go:\d+\),`
-			}
-			start += " read "
-			if len(warnings) != 1 || !regexp.MustCompile(start).MatchString(warnings[0]) {
-				t.Fatalf("expected one warning for two reads that matches %q, got %q", start, warnings)
+			pattern := "^Mock Clock - " + regexp.QuoteMeta(tt.wantReader) +
+				`, reached through github\.com/coder/quartz_test\.\S+ \(mock_test\.go:\d+\), read `
+			if len(logged) != 1 || !regexp.MustCompile(pattern).MatchString(logged[0]) ||
+				!strings.Contains(logged[0], want.String()) {
+				t.Fatalf("expected one line that matches %q and contains %s, got %q",
+					pattern, want, logged)
 			}
 		})
 	}
-
-	t.Run("ReadFromLogger", func(t *testing.T) {
-		t.Parallel()
-		tb := &recordingTB{TB: t}
-		mClock := quartz.NewMock(tb)
-		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
-		defer cancel()
-		// The Mock calls its Logger with its lock held, here from Now. The Logger, in another
-		// package, is the reader, but package quartz reached it, so it does not warn.
-		mClock.WithLogger(&otherpkg.DeadlineLogger{Context: ctx})
-		mClock.Now()
-		if warnings := tb.deadlineWarnings(); len(warnings) > 0 {
-			t.Fatalf("expected no warning, got %q", warnings)
-		}
-	})
-
-	t.Run("ReadFromTestingT", func(t *testing.T) {
-		t.Parallel()
-		tb := &recordingTB{TB: t}
-		mClock := quartz.NewMock(tb).WithLogger(quartz.NoOpLogger)
-		first, cancelFirst := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
-		defer cancelFirst()
-		second, cancelSecond := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
-		defer cancelSecond()
-		// Logging the warning for first reads second's deadline from another package.
-		tb.onLogf = func() { otherpkg.ReadDeadline(second) }
-		otherpkg.ReadDeadline(first)
-		if warnings := tb.deadlineWarnings(); len(warnings) != 2 {
-			t.Fatalf("expected two warnings, got %q", warnings)
-		}
-	})
-
-	t.Run("TagsReusedByCaller", func(t *testing.T) {
-		t.Parallel()
-		tb := &recordingTB{TB: t}
-		mClock := quartz.NewMock(tb).WithLogger(quartz.NoOpLogger)
-		tags := []string{"original"}
-		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour), tags...)
-		defer cancel()
-		tags[0] = "reused"
-		otherpkg.ReadDeadline(ctx)
-		if warnings := tb.deadlineWarnings(); len(warnings) != 1 || !strings.Contains(warnings[0], "[original]") {
-			t.Fatalf("expected one warning with the tags at creation, got %q", warnings)
-		}
-	})
-
-	t.Run("ReadAfterTestEnded", func(t *testing.T) {
-		t.Parallel()
-		var tb *recordingTB
-		t.Run("Test", func(t *testing.T) {
-			tb = &recordingTB{TB: t}
-			var ctx context.Context
-			// Registered before NewMock, so it runs after the Mock's cleanup.
-			t.Cleanup(func() { otherpkg.ReadDeadline(ctx) })
-			mClock := quartz.NewMock(tb)
-			var cancel context.CancelFunc
-			ctx, cancel = mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
-			defer cancel()
-		})
-		if warnings := tb.deadlineWarnings(); len(warnings) > 0 {
-			t.Fatalf("expected no warning after the test ended, got %q", warnings)
-		}
-	})
 }
 
 func withDeadline(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	return clock.WithDeadline(context.Background(), d)
 }
 
-func withDeadlineUnder(clock quartz.Clock, parent context.Context, d time.Time) (context.Context, context.CancelFunc) {
-	return clock.WithDeadline(parent, d)
+// underEarlierParent returns a context that expires an hour after d, under a parent that expires
+// at d.
+func underEarlierParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+	parent, cancelParent := clock.WithDeadline(context.Background(), d)
+	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
+	return ctx, func() {
+		cancel()
+		cancelParent()
+	}
 }
 
-// underMockParent returns a withDeadline for the deadline table. With with, it creates a mock
-// parent that expires at d+parentAfter, then the context, under layer(parent), that expires at
-// d+ownAfter.
-func underMockParent(
-	with func(quartz.Clock, context.Context, time.Time) (context.Context, context.CancelFunc),
-	layer func(context.Context) (context.Context, context.CancelFunc),
-	parentAfter, ownAfter time.Duration,
-) func(quartz.Clock, time.Time) (context.Context, context.CancelFunc) {
-	return func(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
-		parent, cancelParent := with(clock, context.Background(), d.Add(parentAfter))
-		layered, cancelLayer := layer(parent)
-		ctx, cancel := with(clock, layered, d.Add(ownAfter))
-		return ctx, func() {
-			cancel()
-			cancelLayer()
-			cancelParent()
-		}
+// underEarlierParentWithoutCancel returns a context that expires at d, under
+// context.WithoutCancel of a parent that expires a minute earlier.
+func underEarlierParentWithoutCancel(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+	parent, cancelParent := clock.WithDeadline(context.Background(), d.Add(-time.Minute))
+	ctx, cancel := clock.WithDeadline(context.WithoutCancel(parent), d)
+	return ctx, func() {
+		cancel()
+		cancelParent()
 	}
 }
 
@@ -957,35 +862,32 @@ func readDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
 
-// recordingTB records what the Mock logs through its TestingT, where deadline warnings go. If
-// onLogf is set, Logf calls it after recording.
+// readThroughWithTimeout reads ctx's deadline through context.WithTimeout, which reads it to
+// compare it with its own timeout.
+func readThroughWithTimeout(ctx context.Context) (time.Time, bool) {
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	return ctx.Deadline()
+}
+
+// recordingTB records what the Mock logs through its TestingT.
 type recordingTB struct {
 	testing.TB
-	onLogf func()
-	mu     sync.Mutex
-	lines  []string
+	mu    sync.Mutex
+	lines []string
 }
 
 func (r *recordingTB) Logf(format string, args ...any) {
 	r.mu.Lock()
 	r.lines = append(r.lines, fmt.Sprintf(format, args...))
 	r.mu.Unlock()
-	if r.onLogf != nil {
-		r.onLogf()
-	}
 	r.TB.Logf(format, args...)
 }
 
-func (r *recordingTB) deadlineWarnings() []string {
+func (r *recordingTB) logged() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var warnings []string
-	for _, l := range r.lines {
-		if strings.Contains(l, " read the deadline ") {
-			warnings = append(warnings, l)
-		}
-	}
-	return warnings
+	return slices.Clone(r.lines)
 }
 
 func TestWithTimeout_CancelIsIdempotentAndRemovesEvent(t *testing.T) {

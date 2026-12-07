@@ -41,17 +41,10 @@ type Mock struct {
 	logger   Logger
 	mu       sync.Mutex
 	testOver bool
-	// pkg is the package that called NewMock, as funcPackage reports it.
-	pkg string
-	// testEnded is testOver for deadline warnings, and warnings counts the warnings being logged.
-	// NewMock's cleanup sets testEnded and waits for warnings to reach zero, so no warning reaches
-	// the TestingT after the test, where Logf panics. warnMu guards both, not mu, which the Mock
-	// holds while it calls its Logger. It is not held while logging, because the TestingT's Logf
-	// may read another mock context's deadline.
-	warnMu    sync.Mutex
-	warnDone  sync.Cond
-	testEnded bool
-	warnings  int
+	// pkg is the package that called NewMock, as funcPackage reports it. foreignRead is the
+	// warning about the first read of a mock deadline from another package; see checkDeadlineRead.
+	pkg         string
+	foreignRead atomic.Pointer[string]
 
 	// cur is the current time
 	cur time.Time
@@ -202,9 +195,6 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// inner holds values and the cancellation cause. It does not inherit parent's cancellation, so
 	// only cancel() decides which error and cause the context reports.
 	inner, innerCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	// c keeps call for its deadline warning, so it must not share the caller's variadic tags.
-	call.Tags = slices.Clone(call.Tags)
-	creator := callerFunc(1)
 	c := &mockCtx{
 		parent:      parent,
 		inner:       inner,
@@ -213,9 +203,6 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		cause:       cause,
 		mock:        m,
 		done:        make(chan struct{}),
-		call:        call,
-		creator:     creator,
-		creatorPkg:  funcPackage(creator),
 	}
 
 	m.mu.Lock()
@@ -630,8 +617,8 @@ func (m *Mock) newTrap(fn clockFunction, tags []string) *Trap {
 	return tr
 }
 
-// WithLogger replaces the default testing logger with a custom one. Warnings that a package other
-// than the test's read a mock context's deadline still go to the TestingT.
+// WithLogger replaces the default testing logger with a custom one. The warning about a mock
+// deadline read from another package still goes to the TestingT.
 //
 // This can be used to discard log messages with:
 //
@@ -657,14 +644,11 @@ func NewMock(tb TestingT) *Mock {
 		cur:    cur,
 		pkg:    funcPackage(callerFunc(0)),
 	}
-	m.warnDone.L = &m.warnMu
 	tb.Cleanup(func() {
-		m.warnMu.Lock()
-		m.testEnded = true
-		for m.warnings > 0 {
-			m.warnDone.Wait()
+		// Through tb, so that WithLogger does not hide it. A read recorded after this is ignored.
+		if w := m.foreignRead.Load(); w != nil {
+			tb.Logf("%s", *w)
 		}
-		m.warnMu.Unlock()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.testOver = true
@@ -782,14 +766,6 @@ type mockCtx struct {
 	// Cause recorded when the deadline fires.
 	cause error
 
-	// call is the Mock call that created c, and creator the function that made it, in package
-	// creatorPkg.
-	call       *apiCall
-	creator    string
-	creatorPkg string
-	// deadlineWarned is set once checkDeadlineReader has logged for c.
-	deadlineWarned atomic.Bool
-
 	// err, done, afterFuncs, and stopParent are guarded by mock.mu. err and done are written
 	// together.
 	err        error
@@ -876,84 +852,42 @@ type mockCtxView struct {
 type mockCtxViewKey struct{}
 
 func (v *mockCtxView) Deadline() (time.Time, bool) {
-	v.c.checkDeadlineReader()
-	return v.c.Deadline()
+	d, ok := v.c.Deadline()
+	v.c.mock.checkDeadlineRead(d)
+	return d, ok
 }
 
-// checkDeadlineReader logs, once for c, when c's deadline is read from a package other than the
-// packages that called NewMock and created c. Code there likely compares the mock deadline with
-// time.Now and fails with no hint of the cause, as net.Dialer fails with an i/o timeout. Finding
-// the reader unwinds the stack, so c stops checking once it has logged. checkDeadlineReader must be
+// checkDeadlineRead records a warning, for NewMock's cleanup to log, about the first read of a mock
+// deadline d from a package other than m.pkg and quartz. Code there likely compares d with
+// time.Now and fails with no hint of the cause, as net.Dialer fails with an i/o timeout. It must be
 // called directly by the Deadline method that the reader called.
-func (c *mockCtx) checkDeadlineReader() {
-	if c.deadlineWarned.Load() {
+func (m *Mock) checkDeadlineRead(d time.Time) {
+	if m.foreignRead.Load() != nil {
 		return
 	}
 	reader := callerFunc(1)
-	// The frame walk below also skips a reader in package quartz. Returning here spares
-	// newMockCtx's read of the parent's deadline the walk.
-	if strings.HasPrefix(reader, quartzPrefix) {
+	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPrefix) {
 		return
 	}
-	if pkg := funcPackage(reader); pkg == "" || c.allowsReader(pkg) {
-		return
-	}
-	// Name the call in an allowed package that reached the reader, which the test writer can find.
-	// A reader that package quartz reached first, such as a forwarding Deadline method between
-	// newMockCtx and c, does not warn.
+	// Name the call in m.pkg that reached the reader, which the test writer can find.
 	var via string
 	var pcs [64]uintptr
-	// Skip runtime.Callers, checkDeadlineReader, mockCtxView.Deadline, and the reader.
+	// Skip runtime.Callers, checkDeadlineRead, mockCtxView.Deadline, and the reader.
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(4, pcs[:])])
 	for more := true; more; {
 		var f runtime.Frame
 		f, more = frames.Next()
-		if strings.HasPrefix(f.Function, quartzPrefix) {
-			return
-		}
-		if pkg := funcPackage(f.Function); pkg != "" && c.allowsReader(pkg) {
-			via = fmt.Sprintf(", reached through %s (%s:%d),", f.Function, filepath.Base(f.File), f.Line)
+		if funcPackage(f.Function) == m.pkg {
+			via = fmt.Sprintf(", reached through %s (%s:%d),",
+				f.Function, filepath.Base(f.File), f.Line)
 			break
 		}
 	}
-	if !c.mock.beginWarning() {
-		return
-	}
-	defer c.mock.endWarning()
-	if !c.deadlineWarned.CompareAndSwap(false, true) {
-		return
-	}
-	c.mock.tb.Logf("Mock Clock - %s%s read the deadline of a mock context that %s created with "+
-		"%s. The deadline is mock time (%s), so code that compares it with time.Now sees it as "+
-		"already past. Keep mock contexts inside the code under test, and pass a context from the "+
-		"context package across package boundaries.",
-		reader, via, c.creator, c.call, c.reportedDeadline)
-}
-
-// allowsReader reports whether pkg, from funcPackage, may read c's deadline without a warning.
-func (c *mockCtx) allowsReader(pkg string) bool {
-	return pkg == c.mock.pkg || pkg == c.creatorPkg
-}
-
-// beginWarning reports whether the test is still running and, if it is, counts a deadline warning
-// until endWarning.
-func (m *Mock) beginWarning() bool {
-	m.warnMu.Lock()
-	defer m.warnMu.Unlock()
-	if m.testEnded {
-		return false
-	}
-	m.warnings++
-	return true
-}
-
-func (m *Mock) endWarning() {
-	m.warnMu.Lock()
-	defer m.warnMu.Unlock()
-	m.warnings--
-	if m.warnings == 0 {
-		m.warnDone.Broadcast()
-	}
+	w := fmt.Sprintf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
+		"time (%s), so code that compares it with time.Now sees it as already past. Keep mock "+
+		"contexts inside the code under test, and pass a context from the context package across "+
+		"package boundaries.", reader, via, d)
+	m.foreignRead.CompareAndSwap(nil, &w)
 }
 
 // callerFunc returns the name of the function skip frames above the caller of the function that
@@ -965,27 +899,9 @@ func callerFunc(skip int) string {
 	if runtime.Callers(skip+3, pc[:]) == 0 {
 		return ""
 	}
-	funcNamesMu.RLock()
-	name, ok := funcNames[pc[0]]
-	funcNamesMu.RUnlock()
-	if ok {
-		return name
-	}
-	// A new slice, so that pc does not escape to the heap through runtime.Frames.
-	f, _ := runtime.CallersFrames([]uintptr{pc[0]}).Next()
-	funcNamesMu.Lock()
-	funcNames[pc[0]] = f.Function
-	funcNamesMu.Unlock()
+	f, _ := runtime.CallersFrames(pc[:]).Next()
 	return f.Function
 }
-
-// funcNames caches the names that callerFunc resolves, by program counter, because resolving a name
-// costs more than finding the program counter and allocates. A program counter that runtime.Callers
-// returns always resolves to the same name.
-var (
-	funcNamesMu sync.RWMutex
-	funcNames   = map[uintptr]string{}
-)
 
 // funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
 // the empty string if fn has none. An external test package foo_test counts as package foo. The
