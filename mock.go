@@ -913,9 +913,27 @@ func callerFunc(skip int) string {
 	if runtime.Callers(skip+3, pc[:]) == 0 {
 		return ""
 	}
-	f, _ := runtime.CallersFrames(pc[:]).Next()
+	funcNamesMu.RLock()
+	name, ok := funcNames[pc[0]]
+	funcNamesMu.RUnlock()
+	if ok {
+		return name
+	}
+	// A new slice, so that pc does not escape to the heap through runtime.Frames.
+	f, _ := runtime.CallersFrames([]uintptr{pc[0]}).Next()
+	funcNamesMu.Lock()
+	funcNames[pc[0]] = f.Function
+	funcNamesMu.Unlock()
 	return f.Function
 }
+
+// funcNames caches the names that callerFunc resolves, by program counter, because resolving a name
+// costs more than finding the program counter and allocates. A program counter that runtime.Callers
+// returns always resolves to the same name.
+var (
+	funcNamesMu sync.RWMutex
+	funcNames   = map[uintptr]string{}
+)
 
 // funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
 // the empty string if fn has none. An external test package foo_test counts as package foo. The
