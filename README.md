@@ -491,6 +491,12 @@ Inside a bubble:
   Make them longer than the bubble time that passes while they are in use: a 10-second `ctx` expires
   during a `time.Sleep(time.Minute)`. A long timeout costs no wall time: when every goroutine in the
   bubble is durably blocked, bubble time jumps to the earliest pending timer.
+- Bubble time starts at Jan 1, 2000, 00:00 UTC, earlier than a `*Mock`'s default start time of
+  Jan 1, 2024. Code that uses a mock context's `Deadline()` against `time.Now()`, such as
+  `conn.SetDeadline` or `time.Until`, sees it about 24 years in the future rather than already past
+  and waits instead of timing out at once. `context.WithTimeout` keeps its own bubble-time timeout.
+  Keep mock contexts out of such code, as in [Keep mock contexts inside the code under
+  test](#keep-mock-contexts-inside-the-code-under-test).
 
 ## Why another time testing library?
 
