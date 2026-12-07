@@ -369,8 +369,9 @@ removes the pending mock event. Cause variants preserve the cause for `context.C
 With a `*Mock`, `ctx.Deadline()` returns the deadline in mock time, or the parent's deadline if that
 is earlier. Code that compares it with `time.Now()` sees it as already past: `net.Dialer` fails with
 `i/o timeout`, and `context.WithTimeout` ignores its own timeout. Do not pass mock contexts to such
-code; pass it a context from the `context` package. When the test ends, the `*Mock` logs a read of a
-mock deadline from a package other than the test's and the package it tests.
+code; pass it a context from the `context` package. The `*Mock` logs a warning when one of its
+deadlines is first read from a package other than the one that called `NewMock`, where `foo_test`
+counts as `foo`.
 
 ## Recommended Patterns
 
