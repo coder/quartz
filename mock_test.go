@@ -756,8 +756,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	t.Parallel()
 
 	// Each row runs a test that calls NewMock through newMock and reads the deadline of the context
-	// from withDeadline twice through read. A read from a package other than the one that called
-	// NewMock, its _test pair, and quartz is logged once, when the test ends.
+	// from withDeadline twice through read. The first read from a package other than the one that
+	// called NewMock, its _test pair, and quartz is logged at once.
 	tests := []struct {
 		name    string
 		newMock func(quartz.TestingT) *quartz.Mock
@@ -794,26 +794,20 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var tb *recordingTB
-			var want time.Time
-			t.Run("Test", func(t *testing.T) {
-				tb = &recordingTB{TB: t}
-				mClock := tt.newMock(tb).WithLogger(quartz.NoOpLogger)
-				want = mClock.Now().Add(time.Hour)
-				ctx, cancel := tt.withDeadline(mClock, want)
-				defer cancel()
+			tb := &recordingTB{TB: t}
+			mClock := tt.newMock(tb).WithLogger(quartz.NoOpLogger)
+			want := mClock.Now().Add(time.Hour)
+			ctx, cancel := tt.withDeadline(mClock, want)
+			defer cancel()
 
-				for i := 0; i < 2; i++ {
-					got, ok := tt.read(ctx)
-					if !ok || !got.Equal(want) {
-						t.Fatalf("expected deadline %s, got %s, %v", want, got, ok)
-					}
+			for i := 0; i < 2; i++ {
+				got, ok := tt.read(ctx)
+				if !ok || !got.Equal(want) {
+					t.Fatalf("expected deadline %s, got %s, %v", want, got, ok)
 				}
-				if logged := tb.logged(); len(logged) > 0 {
-					t.Fatalf("expected nothing logged before the test ended, got %q", logged)
-				}
-			})
+			}
 
+			// Checked before the test's cleanups run, so a warning must be logged at the read.
 			logged := tb.logged()
 			if tt.wantReader == "" {
 				if len(logged) > 0 {

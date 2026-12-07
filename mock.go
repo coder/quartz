@@ -41,10 +41,12 @@ type Mock struct {
 	logger   Logger
 	mu       sync.Mutex
 	testOver bool
-	// pkg is the package that called NewMock, as funcPackage reports it. foreignRead is the
-	// warning about the first read of a mock deadline from another package; see checkDeadlineRead.
-	pkg         string
-	foreignRead atomic.Pointer[string]
+	// pkg is the package that called NewMock, as funcPackage reports it. deadlineWarned is set by
+	// the first read of a mock deadline from another package, and testEnded by NewMock's cleanup;
+	// see checkDeadlineRead.
+	pkg            string
+	deadlineWarned atomic.Bool
+	testEnded      atomic.Bool
 
 	// cur is the current time
 	cur time.Time
@@ -645,10 +647,7 @@ func NewMock(tb TestingT) *Mock {
 		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
-		// Through tb, so that WithLogger does not hide it. A read recorded after this is ignored.
-		if w := m.foreignRead.Load(); w != nil {
-			tb.Logf("%s", *w)
-		}
+		m.testEnded.Store(true)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.testOver = true
@@ -857,16 +856,20 @@ func (v *mockCtxView) Deadline() (time.Time, bool) {
 	return d, ok
 }
 
-// checkDeadlineRead records a warning, for NewMock's cleanup to log, about the first read of a mock
-// deadline d from a package other than m.pkg and quartz. Code there likely compares d with
-// time.Now and fails with no hint of the cause, as net.Dialer fails with an i/o timeout. It must be
-// called directly by the Deadline method that the reader called.
+// checkDeadlineRead logs a warning through the TestingT, so that WithLogger does not hide it, at
+// the first read of a mock deadline d from a package other than m.pkg and quartz. Code there
+// likely compares d with time.Now and fails with no hint of the cause, as net.Dialer fails with an
+// i/o timeout. Claiming the warning before logging also keeps a Logf that reads a mock deadline
+// from logging again. It must be called directly by the Deadline method that the reader called.
 func (m *Mock) checkDeadlineRead(d time.Time) {
-	if m.foreignRead.Load() != nil {
+	if m.deadlineWarned.Load() {
 		return
 	}
 	reader := callerFunc(1)
 	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPrefix) {
+		return
+	}
+	if !m.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
 	// Name the call in m.pkg that reached the reader, which the test writer can find.
@@ -883,11 +886,16 @@ func (m *Mock) checkDeadlineRead(d time.Time) {
 			break
 		}
 	}
-	w := fmt.Sprintf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
+	// A read that races the end of the test can pass this check just before the cleanup sets
+	// testEnded and log after the test has finished, where testing.T.Logf panics. The cleanup does
+	// not wait for a warning in progress, so that window remains.
+	if m.testEnded.Load() {
+		return
+	}
+	m.tb.Logf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
 		"time (%s), so code that compares it with time.Now sees it as already past. Keep mock "+
 		"contexts inside the code under test, and pass a context from the context package across "+
 		"package boundaries.", reader, via, d)
-	m.foreignRead.CompareAndSwap(nil, &w)
 }
 
 // callerFunc returns the name of the function skip frames above the caller of the function that
