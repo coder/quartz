@@ -42,6 +42,11 @@ type Mock struct {
 	testOver bool
 	// pkg is the package that called NewMock, as funcPackage reports it.
 	pkg string
+	// testEnded is testOver for deadline warnings. warnMu guards it instead of mu because a Logger,
+	// which the Mock calls with mu held, may read a mock context's deadline. Holding warnMu while
+	// logging keeps warnings from reaching the TestingT after the test, where Logf panics.
+	warnMu    sync.Mutex
+	testEnded bool
 
 	// cur is the current time
 	cur time.Time
@@ -638,6 +643,9 @@ func NewMock(tb TestingT) *Mock {
 		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
+		m.warnMu.Lock()
+		m.testEnded = true
+		m.warnMu.Unlock()
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.testOver = true
@@ -862,9 +870,9 @@ func (c *mockCtx) checkDeadlineReader() {
 	if pkg == "" || pkg == c.mock.pkg || pkg == funcPackage(c.creator) {
 		return
 	}
-	c.mock.mu.Lock()
-	defer c.mock.mu.Unlock()
-	if c.mock.testOver || !c.deadlineWarned.CompareAndSwap(false, true) {
+	c.mock.warnMu.Lock()
+	defer c.mock.warnMu.Unlock()
+	if c.mock.testEnded || !c.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
 	c.mock.tb.Logf("Mock Clock - %s read the deadline of a mock context that %s created with "+

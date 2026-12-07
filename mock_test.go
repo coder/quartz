@@ -806,6 +806,20 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		})
 	}
 
+	t.Run("ReadFromLogger", func(t *testing.T) {
+		t.Parallel()
+		tb := &recordingTB{TB: t}
+		mClock := quartz.NewMock(tb)
+		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
+		defer cancel()
+		// The Mock calls its Logger with its lock held, here from Now.
+		mClock.WithLogger(&otherpkg.DeadlineLogger{Context: ctx})
+		mClock.Now()
+		if warnings := tb.deadlineWarnings(); len(warnings) != 1 {
+			t.Fatalf("expected one warning, got %q", warnings)
+		}
+	})
+
 	t.Run("ReadAfterTestEnded", func(t *testing.T) {
 		t.Parallel()
 		var tb *recordingTB

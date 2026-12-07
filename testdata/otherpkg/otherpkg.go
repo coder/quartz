@@ -19,3 +19,16 @@ func WithDeadline(clock quartz.Clock, d time.Time) (context.Context, context.Can
 func ReadDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
+
+// DeadlineLogger is a quartz.Logger that reads the deadline of Context on every call.
+type DeadlineLogger struct {
+	Context context.Context
+}
+
+func (l *DeadlineLogger) Log(...any) {
+	_, _ = l.Context.Deadline()
+}
+
+func (l *DeadlineLogger) Logf(string, ...any) {
+	_, _ = l.Context.Deadline()
+}
