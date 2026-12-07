@@ -45,9 +45,9 @@ type Mock struct {
 	pkg string
 	// testEnded is testOver for deadline warnings, and warnings counts the warnings being logged.
 	// NewMock's cleanup sets testEnded and waits for warnings to reach zero, so no warning reaches
-	// the TestingT after the test, where Logf panics. warnMu guards both instead of mu, because a
-	// Logger, which the Mock calls with mu held, may read a mock context's deadline. It is not held
-	// while logging, because the TestingT's Logf may read one too.
+	// the TestingT after the test, where Logf panics. warnMu guards both, not mu, which the Mock
+	// holds while it calls its Logger. It is not held while logging, because the TestingT's Logf may
+	// read another mock context's deadline.
 	warnMu    sync.Mutex
 	warnDone  sync.Cond
 	testEnded bool
@@ -906,6 +906,8 @@ func (c *mockCtx) checkDeadlineReader() {
 		return
 	}
 	reader := callerFunc(1)
+	// The frame walk below also skips a reader in package quartz; this spares deadlineThrough's read
+	// the walk.
 	if strings.HasPrefix(reader, quartzPrefix) {
 		return
 	}
@@ -913,6 +915,8 @@ func (c *mockCtx) checkDeadlineReader() {
 		return
 	}
 	// Name the call in an allowed package that reached the reader, which the test writer can find.
+	// A reader that package quartz reached first, such as a forwarding Deadline method between
+	// deadlineThrough and c, does not warn.
 	var via string
 	var pcs [64]uintptr
 	// Skip runtime.Callers, checkDeadlineReader, mockCtxView.Deadline, and the reader.
@@ -920,6 +924,9 @@ func (c *mockCtx) checkDeadlineReader() {
 	for more := true; more; {
 		var f runtime.Frame
 		f, more = frames.Next()
+		if strings.HasPrefix(f.Function, quartzPrefix) {
+			return
+		}
 		if pkg := funcPackage(f.Function); pkg != "" && c.allowsReader(pkg) {
 			via = fmt.Sprintf(", reached through %s (%s:%d),", f.Function, filepath.Base(f.File), f.Line)
 			break

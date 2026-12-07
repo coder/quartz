@@ -42,3 +42,29 @@ func (l *DeadlineLogger) Log(...any) {
 func (l *DeadlineLogger) Logf(string, ...any) {
 	_, _ = l.Context.Deadline()
 }
+
+// Forwarder is a Context that forwards each method to Parent in a method of its own, as
+// hand-written wrappers do, instead of embedding Parent.
+type Forwarder struct {
+	Parent context.Context
+}
+
+// Deadline returns f.Parent.Deadline().
+func (f Forwarder) Deadline() (time.Time, bool) {
+	return f.Parent.Deadline()
+}
+
+// Done returns f.Parent.Done().
+func (f Forwarder) Done() <-chan struct{} {
+	return f.Parent.Done()
+}
+
+// Err returns f.Parent.Err().
+func (f Forwarder) Err() error {
+	return f.Parent.Err()
+}
+
+// Value returns f.Parent.Value(key).
+func (f Forwarder) Value(key any) any {
+	return f.Parent.Value(key)
+}

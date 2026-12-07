@@ -768,6 +768,9 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	withCancelOverWithoutCancel := func(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithCancel(context.WithoutCancel(ctx))
 	}
+	forwarder := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return otherpkg.Forwarder{Parent: ctx}, func() {}
+	}
 	tests := []struct {
 		name         string
 		newMock      func(quartz.TestingT) *quartz.Mock
@@ -806,6 +809,12 @@ func TestWithDeadline_Deadline(t *testing.T) {
 			name: "EarlierMockParentInOtherPackage", newMock: otherpkg.NewMock,
 			withDeadline: underMockParent(otherpkg.WithDeadlineUnder, direct, 0, time.Hour),
 			readDeadline: otherpkg.ReadDeadline,
+		},
+		// Also not through a forwarding Deadline method in another package, which is the reader.
+		{
+			name: "EarlierMockParentThroughForwarderInOtherPackage", newMock: quartz.NewMock,
+			withDeadline: underMockParent(withDeadlineUnder, forwarder, 0, time.Hour),
+			readDeadline: readDeadline,
 		},
 		{
 			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
@@ -858,11 +867,12 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		mClock := quartz.NewMock(tb)
 		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
 		defer cancel()
-		// The Mock calls its Logger with its lock held, here from Now.
+		// The Mock calls its Logger with its lock held, here from Now. The Logger, in another
+		// package, is the reader, but package quartz reached it, so it does not warn.
 		mClock.WithLogger(&otherpkg.DeadlineLogger{Context: ctx})
 		mClock.Now()
-		if warnings := tb.deadlineWarnings(); len(warnings) != 1 {
-			t.Fatalf("expected one warning, got %q", warnings)
+		if warnings := tb.deadlineWarnings(); len(warnings) > 0 {
+			t.Fatalf("expected no warning, got %q", warnings)
 		}
 	})
 
