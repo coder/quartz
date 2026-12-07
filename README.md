@@ -366,17 +366,11 @@ removes the pending mock event. Cause variants preserve the cause for `context.C
 
 #### Keep mock contexts inside the code under test
 
-With a `*Mock`, `ctx.Deadline()` returns the deadline in mock time, or a mock parent's deadline if
-that is earlier. Code that compares it with `time.Now()` sees it as already past: `net.Dialer` fails
-with `i/o timeout`, `http.Client` skips its `Timeout`, and `context.WithTimeout` drops its own
-timeout. Keep mock contexts inside the code under test, and compare their deadlines with the
-`Clock`, for example with `clock.Until(deadline)`. Pass code in other packages a context from the
-`context` package.
-
-The `*Mock` logs a warning the first time a context's deadline is read from a package other than the
-ones that called `NewMock` and created the context. An external test package `foo_test` counts as
-`foo`. The warning is only a log line, and it also appears when such code only checks `ok` or
-correctly uses `clock.Until(deadline)`.
+With a `*Mock`, `ctx.Deadline()` returns the deadline in mock time, or the parent's deadline if that
+is earlier. Code that compares it with `time.Now()` sees it as already past: `net.Dialer` fails with
+`i/o timeout`, and `context.WithTimeout` ignores its own timeout. Do not pass mock contexts to such
+code; pass it a context from the `context` package. When the test ends, the `*Mock` logs a read of a
+mock deadline from a package other than the test's and the package it tests.
 
 ## Recommended Patterns
 
