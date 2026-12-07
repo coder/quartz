@@ -217,22 +217,10 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		creator:     creator,
 		creatorPkg:  funcPackage(creator),
 	}
-	// p is the nearest mock context, also behind layers that forward Value such as
-	// context.WithValue.
-	p, ok := parent.Value(mockCtxViewKey{}).(*mockCtxView)
-	var inherited time.Time
-	if ok {
-		inherited = p.c.deadlineThrough(parent)
-	}
 
 	m.mu.Lock()
 	m.matchCallLocked(call)
 	c.deadline = deadlineLocked()
-	// As in context.WithDeadline, a parent's earlier deadline is reported instead.
-	c.reportedDeadline = c.deadline
-	if !inherited.IsZero() && inherited.Before(c.deadline) {
-		c.reportedDeadline = inherited
-	}
 	pastDeadline := !c.deadline.After(m.cur)
 	// After the cleanup registered by NewMock has run, the cleanup below runs only after the
 	// caller's cleanup returns, or never if the test has finished, so cancel the context now.
@@ -244,15 +232,24 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	close(call.complete)
 	m.mu.Unlock()
 
+	// As in context.WithDeadline, a parent's earlier deadline is reported instead.
+	c.reportedDeadline = c.deadline
+	if pd, ok := parent.Deadline(); ok && pd.Before(c.reportedDeadline) {
+		c.reportedDeadline = pd
+	}
+
 	if testOver {
 		c.cancel(context.Canceled, ErrMockClockTestEnded)
 	} else if pastDeadline {
 		c.cancel(context.DeadlineExceeded, cause)
 	}
 	var stop func() bool
-	// Register with p, so c is canceled before p's cancellation returns, as stdlib children are.
-	// When Done differs, a layer between them, such as context.WithCancel, can also be canceled on
-	// its own, as in stdlib's parentCancelCtx, so c registers with parent as well.
+	// Register with the nearest mock context, also behind layers that forward Value such as
+	// context.WithValue, so c is canceled before that context's cancellation returns, as stdlib
+	// children are. When Done differs, a layer between them, such as context.WithCancel, can
+	// also be canceled on its own, as in stdlib's parentCancelCtx, so c registers with parent as
+	// well.
+	p, ok := parent.Value(mockCtxViewKey{}).(*mockCtxView)
 	switch {
 	case ok && parent.Done() == p.std.Done():
 		stop = p.c.registerChild(c)
@@ -773,7 +770,7 @@ type mockCtx struct {
 	inner       context.Context
 	innerCancel context.CancelCauseFunc
 	// deadline is when c expires by itself. reportedDeadline is what Deadline returns: the earlier
-	// of deadline and the reportedDeadline of the nearest mock ancestor.
+	// of deadline and the parent's deadline.
 	deadline         time.Time
 	reportedDeadline time.Time
 	// children holds the mock contexts registered through registerChild and is guarded by
@@ -863,19 +860,6 @@ func (c *mockCtx) Deadline() (time.Time, bool) {
 	return c.reportedDeadline, true
 }
 
-// deadlineThrough returns c's reported deadline if parent, a descendant of c's view, reports it
-// too, and the zero time otherwise. Value reaches c also through layers that detach parent from c,
-// such as context.WithoutCancel, which reports no deadline, and a layer from the context package
-// with a deadline of its own reports wall time. checkDeadlineReader does not warn about this read,
-// whose reader is in package quartz.
-func (c *mockCtx) deadlineThrough(parent context.Context) time.Time {
-	d, ok := parent.Deadline()
-	if !ok || !d.Equal(c.reportedDeadline) {
-		return time.Time{}
-	}
-	return d
-}
-
 // mockCtxView is the context that WithDeadline, WithTimeout, and their Cause variants return. Its
 // Done, Err, and Value come from std, the context.WithCancel(c) that newMockCtx creates. std
 // registers with c through c.AfterFunc, so it is canceled with c's error and cause before the
@@ -907,7 +891,7 @@ func (c *mockCtx) checkDeadlineReader() {
 	}
 	reader := callerFunc(1)
 	// The frame walk below also skips a reader in package quartz. Returning here spares
-	// deadlineThrough's read the walk.
+	// newMockCtx's read of the parent's deadline the walk.
 	if strings.HasPrefix(reader, quartzPrefix) {
 		return
 	}
@@ -916,7 +900,7 @@ func (c *mockCtx) checkDeadlineReader() {
 	}
 	// Name the call in an allowed package that reached the reader, which the test writer can find.
 	// A reader that package quartz reached first, such as a forwarding Deadline method between
-	// deadlineThrough and c, does not warn.
+	// newMockCtx and c, does not warn.
 	var via string
 	var pcs [64]uintptr
 	// Skip runtime.Callers, checkDeadlineReader, mockCtxView.Deadline, and the reader.
