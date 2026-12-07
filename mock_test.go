@@ -771,6 +771,16 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	forwarder := func(ctx context.Context) (context.Context, context.CancelFunc) {
 		return otherpkg.Forwarder{Parent: ctx}, func() {}
 	}
+	// With mock time past wall time, context.WithTimeout under a mock parent keeps a wall-clock
+	// deadline of its own instead of the parent's.
+	pastWallTime := func(t quartz.TestingT) *quartz.Mock {
+		m := quartz.NewMock(t)
+		m.Set(time.Date(3000, time.January, 1, 0, 0, 0, 0, time.UTC))
+		return m
+	}
+	wallTimeout := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(ctx, time.Hour)
+	}
 	tests := []struct {
 		name         string
 		newMock      func(quartz.TestingT) *quartz.Mock
@@ -815,6 +825,15 @@ func TestWithDeadline_Deadline(t *testing.T) {
 			name: "EarlierMockParentThroughForwarderInOtherPackage", newMock: quartz.NewMock,
 			withDeadline: underMockParent(withDeadlineUnder, forwarder, 0, time.Hour),
 			readDeadline: readDeadline,
+		},
+		// A wall-clock deadline in between is not adopted. context.WithTimeout warns: it compares
+		// the parent's mock deadline with wall time.
+		{
+			name: "EarlierMockParentThroughWallTimeout", newMock: pastWallTime,
+			withDeadline: underMockParent(withDeadlineUnder, wallTimeout, -time.Minute, 0),
+			readDeadline: readDeadline,
+			wantReader:   "context.WithDeadlineCause",
+			wantVia:      "github.com/coder/quartz_test.TestWithDeadline_Deadline.",
 		},
 		{
 			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
