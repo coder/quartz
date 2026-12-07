@@ -887,8 +887,8 @@ func (m *Mock) checkDeadlineRead(d time.Time) {
 		}
 	}
 	// A read that races the end of the test can pass this check just before the cleanup sets
-	// testEnded and log after the test has finished, where testing.T.Logf panics. The cleanup does
-	// not wait for a warning in progress, so that window remains.
+	// testEnded and log once no parent test is running either, where testing.T.Logf panics. The
+	// cleanup does not wait for a warning in progress, so that window remains.
 	if m.testEnded.Load() {
 		return
 	}

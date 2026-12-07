@@ -43,8 +43,8 @@ type Clock interface {
 	//
 	// With a Mock, ctx.Deadline() returns d in mock time, or parent's deadline if that is earlier.
 	// Code that compares it with time.Now sees it as already past, so do not pass the context to
-	// such code. The Mock logs a warning when one of its deadlines is first read from a package
-	// other than the one that called NewMock, where foo_test counts as foo.
+	// such code. The Mock logs one warning, at the first read of any of its deadlines from a
+	// package other than the one that called NewMock, where foo_test counts as foo.
 	//
 	// With a Mock, by the time cancel returns, or Advance(...).MustWait() returns after the clock
 	// reaches d, the context is done, and so are the contexts derived from it, except those from
