@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +40,8 @@ type Mock struct {
 	logger   Logger
 	mu       sync.Mutex
 	testOver bool
+	// pkg is the package that called NewMock, as funcPackage reports it.
+	pkg string
 
 	// cur is the current time
 	cur time.Time
@@ -195,6 +200,8 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		cause:       cause,
 		mock:        m,
 		done:        make(chan struct{}),
+		call:        call,
+		creator:     callerFunc(1),
 	}
 
 	m.mu.Lock()
@@ -627,6 +634,7 @@ func NewMock(tb TestingT) *Mock {
 		tb:     tb,
 		logger: tb,
 		cur:    cur,
+		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
 		m.mu.Lock()
@@ -743,6 +751,12 @@ type mockCtx struct {
 	// Cause recorded when the deadline fires.
 	cause error
 
+	// call is the Mock call that created c, and creator the function that made it.
+	call    *apiCall
+	creator string
+	// deadlineWarned is set once checkDeadlineReader has logged for c.
+	deadlineWarned atomic.Bool
+
 	// err, done, afterFuncs, and stopParent are guarded by mock.mu. err and done are written
 	// together.
 	err        error
@@ -829,7 +843,60 @@ type mockCtxView struct {
 type mockCtxViewKey struct{}
 
 func (v *mockCtxView) Deadline() (time.Time, bool) {
+	v.c.checkDeadlineReader()
 	return v.c.Deadline()
+}
+
+// checkDeadlineReader logs, once for c, when c's deadline is read from a package other than the
+// packages that called NewMock and created c. Code there likely compares the mock deadline with
+// time.Now and fails with no hint of the cause, as net.Dialer fails with an i/o timeout. Finding
+// the reader unwinds the stack, so c stops checking once it has logged. checkDeadlineReader must be
+// called directly by the Deadline method that the reader called.
+func (c *mockCtx) checkDeadlineReader() {
+	if c.deadlineWarned.Load() {
+		return
+	}
+	reader := callerFunc(1)
+	pkg := funcPackage(reader)
+	if pkg == "" || pkg == c.mock.pkg || pkg == funcPackage(c.creator) {
+		return
+	}
+	c.mock.mu.Lock()
+	defer c.mock.mu.Unlock()
+	if c.mock.testOver || !c.deadlineWarned.CompareAndSwap(false, true) {
+		return
+	}
+	c.mock.logger.Logf("Mock Clock - %s read the deadline of a mock context that %s created with "+
+		"%s. The deadline is mock time (%s), so code that compares it with time.Now treats the "+
+		"context as expired. Keep mock contexts inside the code under test, and pass a context from "+
+		"the context package or quartz.NewReal() across package boundaries.",
+		reader, c.creator, c.call, c.deadline)
+}
+
+// callerFunc returns the name of the function skip frames above the caller of the function that
+// calls callerFunc, as runtime.Frame.Function reports it, or the empty string if there is none.
+// Inlined calls count as frames. Wrappers, such as those of promoted methods, do not.
+func callerFunc(skip int) string {
+	var pc [1]uintptr
+	// Skip runtime.Callers, callerFunc, and the function that calls callerFunc.
+	if runtime.Callers(skip+3, pc[:]) == 0 {
+		return ""
+	}
+	f, _ := runtime.CallersFrames(pc[:]).Next()
+	return f.Function
+}
+
+// funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
+// the empty string if fn has none. An external test package foo_test counts as package foo. The
+// linker escapes dots in the last path element, so the first dot after the last slash ends the
+// path.
+func funcPackage(fn string) string {
+	slash := strings.LastIndexByte(fn, '/')
+	dot := strings.IndexByte(fn[slash+1:], '.')
+	if dot < 0 {
+		return ""
+	}
+	return strings.TrimSuffix(fn[:slash+1+dot], "_test")
 }
 
 // Done, Err, and Value check the parent first because stdlib contexts are done as soon as their
