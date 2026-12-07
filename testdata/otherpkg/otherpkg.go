@@ -8,14 +8,17 @@ import (
 	"github.com/coder/quartz"
 )
 
+// NewMock calls quartz.NewMock from this package.
 func NewMock(t quartz.TestingT) *quartz.Mock {
 	return quartz.NewMock(t)
 }
 
+// WithDeadline calls clock.WithDeadline from this package, with a background parent.
 func WithDeadline(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	return clock.WithDeadline(context.Background(), d)
 }
 
+// ReadDeadline reads ctx's deadline from this package.
 func ReadDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
@@ -25,10 +28,12 @@ type DeadlineLogger struct {
 	Context context.Context
 }
 
+// Log reads the deadline of l.Context and discards its arguments.
 func (l *DeadlineLogger) Log(...any) {
 	_, _ = l.Context.Deadline()
 }
 
+// Logf reads the deadline of l.Context and discards its arguments.
 func (l *DeadlineLogger) Logf(string, ...any) {
 	_, _ = l.Context.Deadline()
 }
