@@ -772,6 +772,7 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
 		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, "", ""},
 		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, "", ""},
+		{"EarlierMockParent", quartz.NewMock, withDeadlineUnderEarlierParent, readDeadline, "", ""},
 		{
 			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
 			readDeadline: otherpkg.ReadDeadline,
@@ -852,6 +853,17 @@ func TestWithDeadline_Deadline(t *testing.T) {
 
 func withDeadline(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	return clock.WithDeadline(context.Background(), d)
+}
+
+// withDeadlineUnderEarlierParent returns a context with a deadline an hour after d, whose parent's
+// deadline is d.
+func withDeadlineUnderEarlierParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+	parent, cancelParent := clock.WithDeadline(context.Background(), d)
+	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
+	return ctx, func() {
+		cancel()
+		cancelParent()
+	}
 }
 
 func readDeadline(ctx context.Context) (time.Time, bool) {

@@ -211,10 +211,19 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		creator:     creator,
 		creatorPkg:  funcPackage(creator),
 	}
+	// p is the nearest mock context, also behind layers that forward Value such as
+	// context.WithValue.
+	p, ok := parent.Value(mockCtxViewKey{}).(*mockCtxView)
 
 	m.mu.Lock()
 	m.matchCallLocked(call)
 	c.deadline = deadlineLocked()
+	// As in context.WithDeadline, a parent's earlier deadline is reported instead. The deadline of
+	// a parent from the context package is wall time, so only mock parents count.
+	c.reportedDeadline = c.deadline
+	if ok && p.c.reportedDeadline.Before(c.deadline) {
+		c.reportedDeadline = p.c.reportedDeadline
+	}
 	pastDeadline := !c.deadline.After(m.cur)
 	// After the cleanup registered by NewMock has run, the cleanup below runs only after the
 	// caller's cleanup returns, or never if the test has finished, so cancel the context now.
@@ -232,12 +241,9 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		c.cancel(context.DeadlineExceeded, cause)
 	}
 	var stop func() bool
-	// Register with the nearest mock context, also behind layers that forward Value such as
-	// context.WithValue, so c is canceled before that context's cancellation returns, as stdlib
-	// children are. When Done differs, a layer between them, such as context.WithCancel, can
-	// also be canceled on its own, as in stdlib's parentCancelCtx, so c registers with parent as
-	// well.
-	p, ok := parent.Value(mockCtxViewKey{}).(*mockCtxView)
+	// Register with p, so c is canceled before p's cancellation returns, as stdlib children are.
+	// When Done differs, a layer between them, such as context.WithCancel, can also be canceled on
+	// its own, as in stdlib's parentCancelCtx, so c registers with parent as well.
 	switch {
 	case ok && parent.Done() == p.std.Done():
 		stop = p.c.registerChild(c)
@@ -753,7 +759,10 @@ type mockCtx struct {
 	// fire instead of ours.
 	inner       context.Context
 	innerCancel context.CancelCauseFunc
-	deadline    time.Time
+	// deadline is when c expires by itself. reportedDeadline is what Deadline returns: the earlier
+	// of deadline and the reportedDeadline of the nearest mock ancestor.
+	deadline         time.Time
+	reportedDeadline time.Time
 	// children holds the mock contexts registered through registerChild and is guarded by
 	// mock.mu. finished is closed once c and every mock context canceled with it are canceled. It
 	// does not wait for cancel to unregister them from their parents.
@@ -838,7 +847,7 @@ func (c *mockCtx) registerChild(child *mockCtx) (stop func() bool) {
 }
 
 func (c *mockCtx) Deadline() (time.Time, bool) {
-	return c.deadline, true
+	return c.reportedDeadline, true
 }
 
 // mockCtxView is the context that WithDeadline, WithTimeout, and their Cause variants return. Its
@@ -896,7 +905,7 @@ func (c *mockCtx) checkDeadlineReader() {
 		"%s. The deadline is mock time (%s), so code that compares it with time.Now sees it as "+
 		"already past. Keep mock contexts inside the code under test, and pass a context from the "+
 		"context package across package boundaries.",
-		reader, via, c.creator, c.call, c.deadline)
+		reader, via, c.creator, c.call, c.reportedDeadline)
 }
 
 // allowsReader reports whether pkg, from funcPackage, may read c's deadline without a warning.
