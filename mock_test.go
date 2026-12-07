@@ -752,36 +752,18 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 func TestWithDeadline_Deadline(t *testing.T) {
 	t.Parallel()
 
-	t.Run("NoParentDeadline", func(t *testing.T) {
-		t.Parallel()
-		mClock := quartz.NewMock(t)
-		ctx, cancel := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
-		defer cancel()
+	mClock := quartz.NewMock(t)
+	deadline := mClock.Now().Add(time.Hour)
+	ctx, cancel := mClock.WithDeadline(context.Background(), deadline)
+	defer cancel()
 
-		// Code that requires a deadline still finds one, and it is in the wall-clock future.
-		got, ok := ctx.Deadline()
-		if !ok {
-			t.Fatal("expected deadline")
-		}
-		if got.Year() != 9999 {
-			t.Fatalf("expected deadline in year 9999, got %s", got)
-		}
-	})
-
-	t.Run("ParentDeadline", func(t *testing.T) {
-		t.Parallel()
-		mClock := quartz.NewMock(t)
-		parent, parentCancel := context.WithTimeout(context.Background(), time.Hour)
-		defer parentCancel()
-		want, _ := parent.Deadline()
-		ctx, cancel := mClock.WithDeadline(parent, mClock.Now().Add(time.Minute))
-		defer cancel()
-
-		got, ok := ctx.Deadline()
-		if !ok || !got.Equal(want) {
-			t.Fatalf("expected parent deadline %s, got %s, %v", want, got, ok)
-		}
-	})
+	got, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline")
+	}
+	if !got.Equal(deadline) {
+		t.Fatalf("expected deadline %s, got %s", deadline, got)
+	}
 }
 
 func TestWithTimeout_CancelIsIdempotentAndRemovesEvent(t *testing.T) {

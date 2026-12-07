@@ -187,19 +187,14 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// inner holds values and the cancellation cause. It does not inherit parent's cancellation, so
 	// only cancel() decides which error and cause the context reports.
 	inner, innerCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	wallDeadline, ok := parent.Deadline()
-	if !ok {
-		wallDeadline = noWallDeadline
-	}
 	c := &mockCtx{
-		parent:       parent,
-		inner:        inner,
-		innerCancel:  innerCancel,
-		wallDeadline: wallDeadline,
-		finished:     make(chan struct{}),
-		cause:        cause,
-		mock:         m,
-		done:         make(chan struct{}),
+		parent:      parent,
+		inner:       inner,
+		innerCancel: innerCancel,
+		finished:    make(chan struct{}),
+		cause:       cause,
+		mock:        m,
+		done:        make(chan struct{}),
 	}
 
 	m.mu.Lock()
@@ -738,10 +733,7 @@ type mockCtx struct {
 	// fire instead of ours.
 	inner       context.Context
 	innerCancel context.CancelCauseFunc
-	// deadline is in mock time and schedules the event.
-	deadline time.Time
-	// wallDeadline is what Deadline() reports; see noWallDeadline.
-	wallDeadline time.Time
+	deadline    time.Time
 	// children holds the mock contexts registered through registerChild and is guarded by
 	// mock.mu. finished is closed once c and every mock context canceled with it are canceled. It
 	// does not wait for cancel to unregister them from their parents.
@@ -761,16 +753,6 @@ type mockCtx struct {
 
 // afterFunc gives each registration a pointer identity for stop to find; funcs are not comparable.
 type afterFunc struct{ f func() }
-
-// noWallDeadline is what Deadline() reports for a mock context whose parent has no deadline.
-//
-// Code that reads ctx.Deadline() compares it with time.Now() or hands it to wall-clock APIs such as
-// net.Dialer, net.Conn.SetDeadline, http.Client, gRPC, and x/time/rate. Mock time is unrelated to
-// wall time, so reporting the mock deadline makes those consumers see an expired deadline, and
-// converting it to wall time would make a mock timeout expire real I/O. Reporting the parent's
-// deadline, or a deadline that never arrives, keeps ok == true for code that requires a deadline
-// while leaving expiry to Done() and Err(), which follow mock time.
-var noWallDeadline = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
 
 // AfterFunc lets the stdlib context behind c's mockCtxView register for cancellation instead of
 // starting a goroutine that waits on Done (see context.afterFuncer). Registered functions run
@@ -828,7 +810,7 @@ func (c *mockCtx) registerChild(child *mockCtx) (stop func() bool) {
 }
 
 func (c *mockCtx) Deadline() (time.Time, bool) {
-	return c.wallDeadline, true
+	return c.deadline, true
 }
 
 // mockCtxView is the context that WithDeadline, WithTimeout, and their Cause variants return. Its
