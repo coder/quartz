@@ -781,8 +781,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			logs := &testLogger{}
-			mClock := tt.newMock(t).WithLogger(logs)
+			tb := &recordingTB{TB: t}
+			mClock := tt.newMock(tb).WithLogger(quartz.NoOpLogger)
 			want := mClock.Now().Add(time.Hour)
 			ctx, cancel := tt.withDeadline(mClock, want)
 			defer cancel()
@@ -793,7 +793,7 @@ func TestWithDeadline_Deadline(t *testing.T) {
 					t.Fatalf("expected deadline %s, got %s, %v", want, got, ok)
 				}
 			}
-			warnings := deadlineWarnings(logs)
+			warnings := tb.deadlineWarnings()
 			if tt.wantReader == "" {
 				if len(warnings) > 0 {
 					t.Fatalf("expected no warning, got %q", warnings)
@@ -808,17 +808,18 @@ func TestWithDeadline_Deadline(t *testing.T) {
 
 	t.Run("ReadAfterTestEnded", func(t *testing.T) {
 		t.Parallel()
-		logs := &testLogger{}
+		var tb *recordingTB
 		t.Run("Test", func(t *testing.T) {
+			tb = &recordingTB{TB: t}
 			var ctx context.Context
 			// Registered before NewMock, so it runs after the Mock's cleanup.
 			t.Cleanup(func() { otherpkg.ReadDeadline(ctx) })
-			mClock := quartz.NewMock(t).WithLogger(logs)
+			mClock := quartz.NewMock(tb)
 			var cancel context.CancelFunc
 			ctx, cancel = mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
 			defer cancel()
 		})
-		if warnings := deadlineWarnings(logs); len(warnings) > 0 {
+		if warnings := tb.deadlineWarnings(); len(warnings) > 0 {
 			t.Fatalf("expected no warning after the test ended, got %q", warnings)
 		}
 	})
@@ -832,9 +833,25 @@ func readDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
 
-func deadlineWarnings(logs *testLogger) []string {
+// recordingTB records what the Mock logs through its TestingT, where deadline warnings go.
+type recordingTB struct {
+	testing.TB
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *recordingTB) Logf(format string, args ...any) {
+	r.mu.Lock()
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+	r.TB.Logf(format, args...)
+}
+
+func (r *recordingTB) deadlineWarnings() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var warnings []string
-	for _, l := range logs.calls {
+	for _, l := range r.lines {
 		if strings.Contains(l, " read the deadline ") {
 			warnings = append(warnings, l)
 		}

@@ -610,7 +610,8 @@ func (m *Mock) newTrap(fn clockFunction, tags []string) *Trap {
 	return tr
 }
 
-// WithLogger replaces the default testing logger with a custom one.
+// WithLogger replaces the default testing logger with a custom one. Warnings that a package other
+// than the test's read a mock context's deadline still go to the TestingT.
 //
 // This can be used to discard log messages with:
 //
@@ -866,7 +867,7 @@ func (c *mockCtx) checkDeadlineReader() {
 	if c.mock.testOver || !c.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
-	c.mock.logger.Logf("Mock Clock - %s read the deadline of a mock context that %s created with "+
+	c.mock.tb.Logf("Mock Clock - %s read the deadline of a mock context that %s created with "+
 		"%s. The deadline is mock time (%s), so code that compares it with time.Now treats the "+
 		"context as expired. Keep mock contexts inside the code under test, and pass a context from "+
 		"the context package or quartz.NewReal() across package boundaries.",
