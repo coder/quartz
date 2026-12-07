@@ -748,8 +748,8 @@ type mockCtx struct {
 
 	// inner stores the cancellation cause so context.Cause() can find it via Value(&cancelCtxKey).
 	// Done() must NOT return inner.Done(): stdlib's parentCancelCtx fast-path would then attach
-	// descendants directly to inner, and they would read inner's context.Canceled Err() on deadline
-	// fire instead of ours.
+	// std directly to inner, and std would read inner's context.Canceled Err() on deadline fire
+	// instead of ours.
 	inner       context.Context
 	innerCancel context.CancelCauseFunc
 	// deadline is when c expires by itself. reportedDeadline is what Deadline returns: the earlier
