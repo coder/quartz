@@ -780,11 +780,8 @@ type mockCtx struct {
 	call       *apiCall
 	creator    string
 	creatorPkg string
-	// deadlineWarned is set once checkDeadlineReader has logged for c. internalReads counts reads
-	// of c's deadline in progress in deadlineThrough, during which no read warns: a read from
-	// another package then warns at its next read instead.
+	// deadlineWarned is set once checkDeadlineReader has logged for c.
 	deadlineWarned atomic.Bool
-	internalReads  atomic.Int32
 
 	// err, done, afterFuncs, and stopParent are guarded by mock.mu. err and done are written
 	// together.
@@ -859,11 +856,10 @@ func (c *mockCtx) Deadline() (time.Time, bool) {
 // deadlineThrough returns c's reported deadline if parent, a descendant of c's view, reports it
 // too, and the zero time otherwise. Value reaches c also through layers that detach parent from c,
 // such as context.WithoutCancel, which reports no deadline, and a layer from the context package
-// with a deadline of its own reports wall time. Reads that deadlineThrough makes do not warn.
+// with a deadline of its own reports wall time. checkDeadlineReader does not warn about this read,
+// whose reader is in package quartz.
 func (c *mockCtx) deadlineThrough(parent context.Context) time.Time {
-	c.internalReads.Add(1)
 	d, ok := parent.Deadline()
-	c.internalReads.Add(-1)
 	if !ok || !d.Equal(c.reportedDeadline) {
 		return time.Time{}
 	}
@@ -896,10 +892,13 @@ func (v *mockCtxView) Deadline() (time.Time, bool) {
 // the reader unwinds the stack, so c stops checking once it has logged. checkDeadlineReader must be
 // called directly by the Deadline method that the reader called.
 func (c *mockCtx) checkDeadlineReader() {
-	if c.deadlineWarned.Load() || c.internalReads.Load() > 0 {
+	if c.deadlineWarned.Load() {
 		return
 	}
 	reader := callerFunc(1)
+	if strings.HasPrefix(reader, quartzPrefix) {
+		return
+	}
 	if pkg := funcPackage(reader); pkg == "" || c.allowsReader(pkg) {
 		return
 	}
@@ -976,6 +975,15 @@ func funcPackage(fn string) string {
 	}
 	return strings.TrimSuffix(fn[:slash+1+dot], "_test")
 }
+
+// quartzPrefix begins the name of each function in package quartz, as callerFunc reports it, and of
+// none in quartz_test.
+var quartzPrefix = func() string {
+	var pc [1]uintptr
+	runtime.Callers(1, pc[:])
+	f, _ := runtime.CallersFrames(pc[:]).Next()
+	return funcPackage(f.Function) + "."
+}()
 
 // Done, Err, and Value check the parent first because stdlib contexts are done as soon as their
 // parent is, but c may learn of its parent's cancellation from a goroutine. Only the cancellation
