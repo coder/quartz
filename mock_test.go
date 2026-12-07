@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -761,21 +762,26 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		newMock      func(quartz.TestingT) *quartz.Mock
 		withDeadline func(quartz.Clock, time.Time) (context.Context, context.CancelFunc)
 		readDeadline func(context.Context) (time.Time, bool)
-		// wantReader is the function that the warning names, or empty if no read may warn.
-		wantReader string
+		// wantReader is the function that the warning names, or empty if no read may warn. wantVia
+		// is the start of the name of the function in mock_test.go that the warning says reached
+		// the reader, or empty if it must name none.
+		wantReader, wantVia string
 	}{
-		{"SamePackage", quartz.NewMock, withDeadline, readDeadline, ""},
-		{"NewMockPackage", quartz.NewMock, otherpkg.WithDeadline, readDeadline, ""},
-		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, ""},
-		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, ""},
-		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, ""},
+		{"SamePackage", quartz.NewMock, withDeadline, readDeadline, "", ""},
+		{"NewMockPackage", quartz.NewMock, otherpkg.WithDeadline, readDeadline, "", ""},
+		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
+		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, "", ""},
+		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, "", ""},
 		{
-			"OtherPackage", quartz.NewMock, withDeadline, otherpkg.ReadDeadline,
-			"github.com/coder/quartz/testdata/otherpkg.ReadDeadline",
+			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
+			readDeadline: otherpkg.ReadDeadline,
+			wantReader:   "github.com/coder/quartz/testdata/otherpkg.ReadDeadline",
+			wantVia:      "github.com/coder/quartz_test.TestWithDeadline_Deadline.",
 		},
 		{
-			"MockAndContextFromOtherPackage", otherpkg.NewMock, otherpkg.WithDeadline, readDeadline,
-			"github.com/coder/quartz_test.readDeadline",
+			name: "MockAndContextFromOtherPackage", newMock: otherpkg.NewMock,
+			withDeadline: otherpkg.WithDeadline, readDeadline: readDeadline,
+			wantReader: "github.com/coder/quartz_test.readDeadline",
 		},
 	}
 	for _, tt := range tests {
@@ -800,8 +806,13 @@ func TestWithDeadline_Deadline(t *testing.T) {
 				}
 				return
 			}
-			if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "Mock Clock - "+tt.wantReader+" read ") {
-				t.Fatalf("expected one warning that names %s for two reads, got %q", tt.wantReader, warnings)
+			start := "^Mock Clock - " + regexp.QuoteMeta(tt.wantReader)
+			if tt.wantVia != "" {
+				start += ", reached through " + regexp.QuoteMeta(tt.wantVia) + `\S* \(mock_test\.go:\d+\),`
+			}
+			start += " read "
+			if len(warnings) != 1 || !regexp.MustCompile(start).MatchString(warnings[0]) {
+				t.Fatalf("expected one warning for two reads that matches %q, got %q", start, warnings)
 			}
 		})
 	}

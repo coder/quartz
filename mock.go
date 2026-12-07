@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -197,6 +198,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// inner holds values and the cancellation cause. It does not inherit parent's cancellation, so
 	// only cancel() decides which error and cause the context reports.
 	inner, innerCancel := context.WithCancelCause(context.WithoutCancel(parent))
+	creator := callerFunc(1)
 	c := &mockCtx{
 		parent:      parent,
 		inner:       inner,
@@ -206,7 +208,8 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		mock:        m,
 		done:        make(chan struct{}),
 		call:        call,
-		creator:     callerFunc(1),
+		creator:     creator,
+		creatorPkg:  funcPackage(creator),
 	}
 
 	m.mu.Lock()
@@ -760,9 +763,11 @@ type mockCtx struct {
 	// Cause recorded when the deadline fires.
 	cause error
 
-	// call is the Mock call that created c, and creator the function that made it.
-	call    *apiCall
-	creator string
+	// call is the Mock call that created c, and creator the function that made it, in package
+	// creatorPkg.
+	call       *apiCall
+	creator    string
+	creatorPkg string
 	// deadlineWarned is set once checkDeadlineReader has logged for c.
 	deadlineWarned atomic.Bool
 
@@ -866,20 +871,37 @@ func (c *mockCtx) checkDeadlineReader() {
 		return
 	}
 	reader := callerFunc(1)
-	pkg := funcPackage(reader)
-	if pkg == "" || pkg == c.mock.pkg || pkg == funcPackage(c.creator) {
+	if pkg := funcPackage(reader); pkg == "" || c.allowsReader(pkg) {
 		return
+	}
+	// Name the call in an allowed package that reached the reader, which the test writer can find.
+	var via string
+	var pcs [64]uintptr
+	// Skip runtime.Callers, checkDeadlineReader, mockCtxView.Deadline, and the reader.
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(4, pcs[:])])
+	for more := true; more; {
+		var f runtime.Frame
+		f, more = frames.Next()
+		if pkg := funcPackage(f.Function); pkg != "" && c.allowsReader(pkg) {
+			via = fmt.Sprintf(", reached through %s (%s:%d),", f.Function, filepath.Base(f.File), f.Line)
+			break
+		}
 	}
 	c.mock.warnMu.Lock()
 	defer c.mock.warnMu.Unlock()
 	if c.mock.testEnded || !c.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
-	c.mock.tb.Logf("Mock Clock - %s read the deadline of a mock context that %s created with "+
-		"%s. The deadline is mock time (%s), so code that compares it with time.Now treats the "+
-		"context as expired. Keep mock contexts inside the code under test, and pass a context from "+
-		"the context package or quartz.NewReal() across package boundaries.",
-		reader, c.creator, c.call, c.deadline)
+	c.mock.tb.Logf("Mock Clock - %s%s read the deadline of a mock context that %s created with "+
+		"%s. The deadline is mock time (%s), so code that compares it with time.Now sees it as "+
+		"already past. Keep mock contexts inside the code under test, and pass a context from the "+
+		"context package across package boundaries.",
+		reader, via, c.creator, c.call, c.deadline)
+}
+
+// allowsReader reports whether pkg, from funcPackage, may read c's deadline without a warning.
+func (c *mockCtx) allowsReader(pkg string) bool {
+	return pkg == c.mock.pkg || pkg == c.creatorPkg
 }
 
 // callerFunc returns the name of the function skip frames above the caller of the function that
