@@ -37,30 +37,20 @@ type Clock interface {
 	Until(t time.Time, tags ...string) time.Duration
 
 	// WithDeadline returns a copy of parent that expires when this Clock reaches d. When it
-	// expires, Err satisfies errors.Is(err, context.DeadlineExceeded). Parent deadlines are not
-	// converted to mock time, so a parent created with context.WithDeadline or context.WithTimeout
-	// can cancel the child independently of this Clock. The returned cancel function is idempotent
-	// and must be called.
+	// expires, Err satisfies errors.Is(err, context.DeadlineExceeded). The copy is also done when
+	// parent is, including when a parent from the context package reaches its deadline in wall
+	// time. The returned cancel function is idempotent and must be called.
 	//
-	// With a Mock clock, Done and Err follow mock time, but ctx.Deadline() reports the parent's
-	// deadline, or a time in year 9999 if the parent has none. Libraries such as net.Dialer,
-	// http.Client, and gRPC compare Deadline() with wall time and would treat a mock deadline as
-	// already expired. Code that needs the remaining mock time must compute it from the deadline or
-	// timeout it passed in, not from ctx.Deadline().
+	// With a Mock, ctx.Deadline() returns d, which is mock time. Code that compares it with
+	// time.Now treats the context as expired, so keep mock contexts inside the code under test,
+	// compare their deadlines with this Clock, and pass other packages a context from the context
+	// package. The Mock logs a warning when the deadline is read from a package other than those
+	// that called NewMock and WithDeadline.
 	//
-	// With a Mock clock, when the cancel function returns, or when Advance(...).MustWait() returns
-	// after the clock reached d, the context is done, along with the contexts derived from it with
-	// the context package's With functions, other than WithoutCancel, or with the Mock's With
-	// methods. This includes contexts derived through a wrapper that forwards Done and Value, such
-	// as a struct that embeds the context. A context derived through a Context implementation with
-	// its own Done channel may still be live, because the context package cancels it on another
-	// goroutine.
-	//
-	// When a cancellation starts at a parent from the context package, for example through its
-	// cancel function or its deadline, Err reports it at once, but contexts derived from the
-	// returned context are canceled a moment later on another goroutine, and a Done channel
-	// obtained earlier closes only then. Wait on the derived context's Done or on that earlier
-	// channel instead of checking the derived context's Err.
+	// With a Mock, by the time cancel returns, or Advance(...).MustWait() returns after the clock
+	// reaches d, the context is done, and so are the contexts derived from it, with exceptions that
+	// the README lists. When a parent from the context package cancels the context, the contexts
+	// derived from it are canceled on another goroutine, so wait on their Done channels.
 	WithDeadline(parent context.Context, d time.Time, tags ...string) (context.Context, context.CancelFunc)
 
 	// WithDeadlineCause is like WithDeadline and records cause when this Clock reaches d.

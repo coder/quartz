@@ -328,17 +328,14 @@ if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 }
 ```
 
-A canceled parent cancels the child. A parent created with `context.WithDeadline` or
-`context.WithTimeout` can still cancel the child on wall time because Quartz does not convert
-parent deadlines to mock time.
+The context is also done when its parent is, including when a parent from `context.WithDeadline` or
+`context.WithTimeout` reaches its deadline in wall time.
 
 When `cancel()` returns, or `Advance(...).MustWait()` returns after the clock reaches the deadline,
-the context is done, along with the contexts derived from it with the `context` package's `With`
-functions, other than `WithoutCancel`, or with the `With` methods of the `*Mock`, so the test can
-check them right away. This includes contexts derived through a wrapper that forwards `Done` and
-`Value`, such as a struct that embeds the context. A context derived through a `Context`
-implementation with its own `Done` channel may still be live, because the `context` package cancels
-it on another goroutine.
+the context is done, and so are the contexts derived from it, so the test can check them right away.
+The exceptions are a context from `context.WithoutCancel`, which is never canceled, and a context
+derived through a `Context` type with its own `Done` channel, which the `context` package cancels on
+another goroutine.
 
 When a cancellation starts at a parent from the `context` package, for example through its cancel
 function or its wall-clock deadline, `ctx.Err()` reports it at once, but contexts derived from `ctx`
@@ -367,13 +364,19 @@ contexts created after the test ended are returned already canceled with that ca
 Call the returned cancel function as you would for `context.WithTimeout`. It is idempotent and
 removes the pending mock event. Cause variants preserve the cause for `context.Cause`.
 
-#### `Deadline()` does not report mock time
+#### Keep mock contexts inside the code under test
 
-With a `*Mock`, `ctx.Done()` and `ctx.Err()` follow mock time, but `ctx.Deadline()` reports the
-parent's deadline, or a time in year 9999 if the parent has none. Libraries such as `net.Dialer`,
-`http.Client`, and gRPC compare the deadline with `time.Now()` and would otherwise treat the context
-as already expired. If your code needs the remaining mock time, compute it from the deadline or
-timeout you passed in.
+With a `*Mock`, `ctx.Deadline()` returns the deadline in mock time. Code that compares it with
+`time.Now()` treats the context as expired: `net.Dialer` fails with `i/o timeout`, `http.Client`
+skips its `Timeout`, and `context.WithTimeout` drops its own timeout. Keep mock contexts inside the
+code under test, and compare their deadlines with the `Clock`, for example with
+`clock.Until(deadline)`. Pass code in other packages a context from the `context` package or from
+`quartz.NewReal()`.
+
+The `*Mock` logs a warning the first time a context's deadline is read from a package other than the
+ones that called `NewMock` and created the context. An external test package `foo_test` counts as
+`foo`. If a helper in another package calls `NewMock` for your test, the helper's package counts
+instead of your test's.
 
 ## Recommended Patterns
 
