@@ -15,6 +15,7 @@ import (
 
 	"github.com/coder/quartz"
 	"github.com/coder/quartz/testdata/otherpkg"
+	otherpkgtest "github.com/coder/quartz/testdata/otherpkg_test"
 )
 
 func TestTimer_NegativeDuration(t *testing.T) {
@@ -755,8 +756,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	t.Parallel()
 
 	// Rows vary which package calls NewMock, creates the context, and reads its deadline: this
-	// package, otherpkg, or quartz, which this external test package tests. A read warns only from
-	// a package that did neither of the others.
+	// package, otherpkg, or otherpkg_test, whose functions are named like those of otherpkg's
+	// external test package. A read warns only from a package that did neither of the others.
 	direct := func(ctx context.Context) (context.Context, context.CancelFunc) { return ctx, func() {} }
 	withValue := func(ctx context.Context) (context.Context, context.CancelFunc) {
 		return context.WithValue(ctx, ctxKey{}, "v"), func() {}
@@ -780,8 +781,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		{"SamePackage", quartz.NewMock, withDeadline, readDeadline, "", ""},
 		{"NewMockPackage", quartz.NewMock, otherpkg.WithDeadline, readDeadline, "", ""},
 		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
-		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, "", ""},
-		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, "", ""},
+		{"NewMockExternalTestPackage", otherpkgtest.NewMock, withDeadline, otherpkg.ReadDeadline, "", ""},
+		{"ContextExternalTestPackage", quartz.NewMock, otherpkgtest.WithDeadline, otherpkg.ReadDeadline, "", ""},
 		// A mock parent's earlier deadline is reported, as context.WithDeadline does, unless a
 		// layer such as context.WithoutCancel detaches the context from it.
 		{"EarlierMockParent", quartz.NewMock, underMockParent(withDeadlineUnder, direct, 0, time.Hour), readDeadline, "", ""},
