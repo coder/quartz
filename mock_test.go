@@ -782,6 +782,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		// A parent's earlier deadline is reported, as context.WithDeadline does. The Mock reads it
 		// from package quartz, which must not be logged when another package called NewMock.
 		{"EarlierParent", quartz.NewMock, underEarlierParent, readDeadline, ""},
+		{"EarlierParentWithValue", quartz.NewMock, underEarlierParentWithValue, readDeadline, ""},
+		{"EarlierContextParent", quartz.NewMock, underEarlierContextParent, readDeadline, ""},
 		{
 			"EarlierParentNewMockInOtherPackage", otherpkg.NewMock, underEarlierParent,
 			otherpkg.ReadDeadline, "",
@@ -834,6 +836,28 @@ func withDeadline(clock quartz.Clock, d time.Time) (context.Context, context.Can
 // at d.
 func underEarlierParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	parent, cancelParent := clock.WithDeadline(context.Background(), d)
+	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
+	return ctx, func() {
+		cancel()
+		cancelParent()
+	}
+}
+
+// underEarlierParentWithValue returns a context that expires an hour after d, under
+// context.WithValue of a parent that expires at d.
+func underEarlierParentWithValue(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+	parent, cancelParent := clock.WithDeadline(context.Background(), d)
+	ctx, cancel := clock.WithDeadline(context.WithValue(parent, ctxKey{}, "v"), d.Add(time.Hour))
+	return ctx, func() {
+		cancel()
+		cancelParent()
+	}
+}
+
+// underEarlierContextParent returns a context that expires an hour after d, under a parent from
+// the context package whose wall-clock deadline is d.
+func underEarlierContextParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+	parent, cancelParent := context.WithDeadline(context.Background(), d)
 	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
 	return ctx, func() {
 		cancel()
