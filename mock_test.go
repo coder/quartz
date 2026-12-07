@@ -757,6 +757,16 @@ func TestWithDeadline_Deadline(t *testing.T) {
 	// Rows vary which package calls NewMock, creates the context, and reads its deadline: this
 	// package, otherpkg, or quartz, which this external test package tests. A read warns only from
 	// a package that did neither of the others.
+	direct := func(ctx context.Context) (context.Context, context.CancelFunc) { return ctx, func() {} }
+	withValue := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithValue(ctx, ctxKey{}, "v"), func() {}
+	}
+	withoutCancel := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithoutCancel(ctx), func() {}
+	}
+	withCancelOverWithoutCancel := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.WithoutCancel(ctx))
+	}
 	tests := []struct {
 		name         string
 		newMock      func(quartz.TestingT) *quartz.Mock
@@ -772,7 +782,30 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
 		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, "", ""},
 		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, "", ""},
-		{"EarlierMockParent", quartz.NewMock, withDeadlineUnderEarlierParent, readDeadline, "", ""},
+		// A mock parent's earlier deadline is reported, as context.WithDeadline does, unless a layer
+		// such as context.WithoutCancel detaches the context from it.
+		{"EarlierMockParent", quartz.NewMock, underMockParent(withDeadlineUnder, direct, 0, time.Hour), readDeadline, "", ""},
+		{
+			name: "EarlierMockParentThroughWithValue", newMock: quartz.NewMock,
+			withDeadline: underMockParent(withDeadlineUnder, withValue, 0, time.Hour),
+			readDeadline: readDeadline,
+		},
+		{
+			name: "EarlierMockParentThroughWithoutCancel", newMock: quartz.NewMock,
+			withDeadline: underMockParent(withDeadlineUnder, withoutCancel, -time.Minute, 0),
+			readDeadline: readDeadline,
+		},
+		{
+			name: "EarlierMockParentThroughWithCancelOverWithoutCancel", newMock: quartz.NewMock,
+			withDeadline: underMockParent(withDeadlineUnder, withCancelOverWithoutCancel, -time.Minute, 0),
+			readDeadline: readDeadline,
+		},
+		// The Mock reads the parent's deadline from package quartz, which must not warn.
+		{
+			name: "EarlierMockParentInOtherPackage", newMock: otherpkg.NewMock,
+			withDeadline: underMockParent(otherpkg.WithDeadlineUnder, direct, 0, time.Hour),
+			readDeadline: otherpkg.ReadDeadline,
+		},
 		{
 			name: "OtherPackage", newMock: quartz.NewMock, withDeadline: withDeadline,
 			readDeadline: otherpkg.ReadDeadline,
@@ -855,14 +888,26 @@ func withDeadline(clock quartz.Clock, d time.Time) (context.Context, context.Can
 	return clock.WithDeadline(context.Background(), d)
 }
 
-// withDeadlineUnderEarlierParent returns a context with a deadline an hour after d, whose parent's
-// deadline is d.
-func withDeadlineUnderEarlierParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
-	parent, cancelParent := clock.WithDeadline(context.Background(), d)
-	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
-	return ctx, func() {
-		cancel()
-		cancelParent()
+func withDeadlineUnder(clock quartz.Clock, parent context.Context, d time.Time) (context.Context, context.CancelFunc) {
+	return clock.WithDeadline(parent, d)
+}
+
+// underMockParent returns a withDeadline for the deadline table. With with, it creates a mock parent
+// that expires at d+parentAfter, then the context, under layer(parent), that expires at d+ownAfter.
+func underMockParent(
+	with func(quartz.Clock, context.Context, time.Time) (context.Context, context.CancelFunc),
+	layer func(context.Context) (context.Context, context.CancelFunc),
+	parentAfter, ownAfter time.Duration,
+) func(quartz.Clock, time.Time) (context.Context, context.CancelFunc) {
+	return func(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
+		parent, cancelParent := with(clock, context.Background(), d.Add(parentAfter))
+		layered, cancelLayer := layer(parent)
+		ctx, cancel := with(clock, layered, d.Add(ownAfter))
+		return ctx, func() {
+			cancel()
+			cancelLayer()
+			cancelParent()
+		}
 	}
 }
 

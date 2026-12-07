@@ -18,6 +18,11 @@ func WithDeadline(clock quartz.Clock, d time.Time) (context.Context, context.Can
 	return clock.WithDeadline(context.Background(), d)
 }
 
+// WithDeadlineUnder calls clock.WithDeadline(parent, d) from this package.
+func WithDeadlineUnder(clock quartz.Clock, parent context.Context, d time.Time) (context.Context, context.CancelFunc) {
+	return clock.WithDeadline(parent, d)
+}
+
 // ReadDeadline reads ctx's deadline from this package.
 func ReadDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
