@@ -866,6 +866,22 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		}
 	})
 
+	t.Run("ReadFromTestingT", func(t *testing.T) {
+		t.Parallel()
+		tb := &recordingTB{TB: t}
+		mClock := quartz.NewMock(tb).WithLogger(quartz.NoOpLogger)
+		first, cancelFirst := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
+		defer cancelFirst()
+		second, cancelSecond := mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Hour))
+		defer cancelSecond()
+		// Logging the warning for first reads second's deadline from another package.
+		tb.onLogf = func() { otherpkg.ReadDeadline(second) }
+		otherpkg.ReadDeadline(first)
+		if warnings := tb.deadlineWarnings(); len(warnings) != 2 {
+			t.Fatalf("expected two warnings, got %q", warnings)
+		}
+	})
+
 	t.Run("ReadAfterTestEnded", func(t *testing.T) {
 		t.Parallel()
 		var tb *recordingTB
@@ -917,17 +933,22 @@ func readDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
 
-// recordingTB records what the Mock logs through its TestingT, where deadline warnings go.
+// recordingTB records what the Mock logs through its TestingT, where deadline warnings go. If
+// onLogf is set, Logf calls it after recording.
 type recordingTB struct {
 	testing.TB
-	mu    sync.Mutex
-	lines []string
+	onLogf func()
+	mu     sync.Mutex
+	lines  []string
 }
 
 func (r *recordingTB) Logf(format string, args ...any) {
 	r.mu.Lock()
 	r.lines = append(r.lines, fmt.Sprintf(format, args...))
 	r.mu.Unlock()
+	if r.onLogf != nil {
+		r.onLogf()
+	}
 	r.TB.Logf(format, args...)
 }
 

@@ -43,11 +43,15 @@ type Mock struct {
 	testOver bool
 	// pkg is the package that called NewMock, as funcPackage reports it.
 	pkg string
-	// testEnded is testOver for deadline warnings. warnMu guards it instead of mu because a Logger,
-	// which the Mock calls with mu held, may read a mock context's deadline. Holding warnMu while
-	// logging keeps warnings from reaching the TestingT after the test, where Logf panics.
+	// testEnded is testOver for deadline warnings, and warnings counts the warnings being logged.
+	// NewMock's cleanup sets testEnded and waits for warnings to reach zero, so no warning reaches
+	// the TestingT after the test, where Logf panics. warnMu guards both instead of mu, because a
+	// Logger, which the Mock calls with mu held, may read a mock context's deadline. It is not held
+	// while logging, because the TestingT's Logf may read one too.
 	warnMu    sync.Mutex
+	warnDone  sync.Cond
 	testEnded bool
+	warnings  int
 
 	// cur is the current time
 	cur time.Time
@@ -654,9 +658,13 @@ func NewMock(tb TestingT) *Mock {
 		cur:    cur,
 		pkg:    funcPackage(callerFunc(0)),
 	}
+	m.warnDone.L = &m.warnMu
 	tb.Cleanup(func() {
 		m.warnMu.Lock()
 		m.testEnded = true
+		for m.warnings > 0 {
+			m.warnDone.Wait()
+		}
 		m.warnMu.Unlock()
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -915,9 +923,11 @@ func (c *mockCtx) checkDeadlineReader() {
 			break
 		}
 	}
-	c.mock.warnMu.Lock()
-	defer c.mock.warnMu.Unlock()
-	if c.mock.testEnded || !c.deadlineWarned.CompareAndSwap(false, true) {
+	if !c.mock.beginWarning() {
+		return
+	}
+	defer c.mock.endWarning()
+	if !c.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
 	c.mock.tb.Logf("Mock Clock - %s%s read the deadline of a mock context that %s created with "+
@@ -930,6 +940,27 @@ func (c *mockCtx) checkDeadlineReader() {
 // allowsReader reports whether pkg, from funcPackage, may read c's deadline without a warning.
 func (c *mockCtx) allowsReader(pkg string) bool {
 	return pkg == c.mock.pkg || pkg == c.creatorPkg
+}
+
+// beginWarning reports whether the test is still running and, if it is, counts a deadline warning
+// until endWarning.
+func (m *Mock) beginWarning() bool {
+	m.warnMu.Lock()
+	defer m.warnMu.Unlock()
+	if m.testEnded {
+		return false
+	}
+	m.warnings++
+	return true
+}
+
+func (m *Mock) endWarning() {
+	m.warnMu.Lock()
+	defer m.warnMu.Unlock()
+	m.warnings--
+	if m.warnings == 0 {
+		m.warnDone.Broadcast()
+	}
 }
 
 // callerFunc returns the name of the function skip frames above the caller of the function that
