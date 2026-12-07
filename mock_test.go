@@ -782,8 +782,8 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		{"ContextPackage", quartz.NewMock, otherpkg.WithDeadline, otherpkg.ReadDeadline, "", ""},
 		{"NewMockExternalTestPackage", quartz.NewMock, otherpkg.WithDeadline, quartz.ReadDeadline, "", ""},
 		{"ContextExternalTestPackage", otherpkg.NewMock, withDeadline, quartz.ReadDeadline, "", ""},
-		// A mock parent's earlier deadline is reported, as context.WithDeadline does, unless a layer
-		// such as context.WithoutCancel detaches the context from it.
+		// A mock parent's earlier deadline is reported, as context.WithDeadline does, unless a
+		// layer such as context.WithoutCancel detaches the context from it.
 		{"EarlierMockParent", quartz.NewMock, underMockParent(withDeadlineUnder, direct, 0, time.Hour), readDeadline, "", ""},
 		{
 			name: "EarlierMockParentThroughWithValue", newMock: quartz.NewMock,
@@ -892,8 +892,9 @@ func withDeadlineUnder(clock quartz.Clock, parent context.Context, d time.Time) 
 	return clock.WithDeadline(parent, d)
 }
 
-// underMockParent returns a withDeadline for the deadline table. With with, it creates a mock parent
-// that expires at d+parentAfter, then the context, under layer(parent), that expires at d+ownAfter.
+// underMockParent returns a withDeadline for the deadline table. With with, it creates a mock
+// parent that expires at d+parentAfter, then the context, under layer(parent), that expires at
+// d+ownAfter.
 func underMockParent(
 	with func(quartz.Clock, context.Context, time.Time) (context.Context, context.CancelFunc),
 	layer func(context.Context) (context.Context, context.CancelFunc),

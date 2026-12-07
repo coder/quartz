@@ -856,10 +856,10 @@ func (c *mockCtx) Deadline() (time.Time, bool) {
 	return c.reportedDeadline, true
 }
 
-// deadlineThrough returns c's reported deadline if parent, a descendant of c's view, reports it too,
-// and the zero time otherwise. Value reaches c also through layers that detach parent from c, such
-// as context.WithoutCancel, which reports no deadline, and a layer from the context package with a
-// deadline of its own reports wall time. Reads that deadlineThrough makes do not warn.
+// deadlineThrough returns c's reported deadline if parent, a descendant of c's view, reports it
+// too, and the zero time otherwise. Value reaches c also through layers that detach parent from c,
+// such as context.WithoutCancel, which reports no deadline, and a layer from the context package
+// with a deadline of its own reports wall time. Reads that deadlineThrough makes do not warn.
 func (c *mockCtx) deadlineThrough(parent context.Context) time.Time {
 	c.internalReads.Add(1)
 	d, ok := parent.Deadline()
