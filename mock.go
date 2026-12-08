@@ -33,7 +33,7 @@ type Mock struct {
 	testOver bool
 	// pkg is the package that called NewMock, as funcPackage reports it. deadlineWarned is set by
 	// the first read of a mock deadline from another package, and testEnded by NewMock's cleanup;
-	// see checkDeadlineRead.
+	// see warnForeignDeadlineRead.
 	pkg            string
 	deadlineWarned atomic.Bool
 	testEnded      atomic.Bool

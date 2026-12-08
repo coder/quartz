@@ -44,7 +44,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// inner holds values and the cancellation cause. It does not inherit parent's cancellation, so
 	// only cancel() decides which error and cause the context reports.
 	inner, innerCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	c := &mockCtx{
+	c := &deadlineCtx{
 		parent:      parent,
 		inner:       inner,
 		innerCancel: innerCancel,
@@ -85,7 +85,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	// children are. When Done differs, a layer between them, such as context.WithCancel, can
 	// also be canceled on its own, as in stdlib's parentCancelCtx, so c registers with parent as
 	// well.
-	p, ok := parent.Value(mockCtxViewKey{}).(*mockCtxView)
+	p, ok := parent.Value(mockContextKey{}).(*mockContext)
 	switch {
 	case ok && parent.Done() == p.std.Done():
 		stop = p.c.registerChild(c)
@@ -106,7 +106,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		stop()
 	}
 	std, stdCancel := context.WithCancel(c)
-	return &mockCtxView{std: std, c: c}, func() {
+	return &mockContext{std: std, c: c}, func() {
 		c.cancel(context.Canceled, nil)
 		// If another goroutine canceled c first, it may still be canceling std and the mock
 		// contexts registered with c. Wait for that, as a stdlib cancel that loses a race does.
@@ -123,9 +123,9 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 // Advance or show up in Peek.
 func (m *Mock) checkDoneContexts() {
 	m.mu.Lock()
-	var ctxs []*mockCtx
+	var ctxs []*deadlineCtx
 	for _, e := range m.all {
-		if c, ok := e.(*mockCtx); ok {
+		if c, ok := e.(*deadlineCtx); ok {
 			ctxs = append(ctxs, c)
 		}
 	}
@@ -135,7 +135,7 @@ func (m *Mock) checkDoneContexts() {
 	}
 }
 
-type mockCtx struct {
+type deadlineCtx struct {
 	mock   *Mock
 	parent context.Context
 
@@ -152,7 +152,7 @@ type mockCtx struct {
 	// children holds the mock contexts registered through registerChild and is guarded by
 	// mock.mu. finished is closed once c and every mock context canceled with it are canceled. It
 	// does not wait for cancel to unregister them from their parents.
-	children []*mockCtx
+	children []*deadlineCtx
 	finished chan struct{}
 
 	// Cause recorded when the deadline fires.
@@ -169,11 +169,11 @@ type mockCtx struct {
 // afterFunc gives each registration a pointer identity for stop to find; funcs are not comparable.
 type afterFunc struct{ f func() }
 
-// AfterFunc lets the stdlib context behind c's mockCtxView register for cancellation instead of
+// AfterFunc lets the stdlib context behind c's mockContext register for cancellation instead of
 // starting a goroutine that waits on Done (see context.afterFuncer). Registered functions run
 // before the call that cancels c returns, so that context and its descendants are done by the time
 // cancel() or Advance().MustWait() returns.
-func (c *mockCtx) AfterFunc(f func()) (stop func() bool) {
+func (c *deadlineCtx) AfterFunc(f func()) (stop func() bool) {
 	c.mock.mu.Lock()
 	defer c.mock.mu.Unlock()
 	if c.err != nil {
@@ -198,11 +198,11 @@ func (c *mockCtx) AfterFunc(f func()) (stop func() bool) {
 	}
 }
 
-// registerChild registers child, a mock context created from c's mockCtxView directly or behind
+// registerChild registers child, a mock context created from c's mockContext directly or behind
 // other layers, so c's cancellation cancels it before the call that cancels c returns. Unlike an
 // AfterFunc registration, cancel unregisters child from its parents only after it has canceled
 // every context registered with c, directly or below.
-func (c *mockCtx) registerChild(child *mockCtx) (stop func() bool) {
+func (c *deadlineCtx) registerChild(child *deadlineCtx) (stop func() bool) {
 	c.mock.mu.Lock()
 	defer c.mock.mu.Unlock()
 	if c.err != nil {
@@ -224,42 +224,42 @@ func (c *mockCtx) registerChild(child *mockCtx) (stop func() bool) {
 	}
 }
 
-func (c *mockCtx) Deadline() (time.Time, bool) {
+func (c *deadlineCtx) Deadline() (time.Time, bool) {
 	return c.reportedDeadline, true
 }
 
-// mockCtxView is the context that WithDeadline, WithTimeout, and their Cause variants return. Its
+// mockContext is the context that WithDeadline, WithTimeout, and their Cause variants return. Its
 // Done, Err, and Value come from std, the context.WithCancel(c) that newMockCtx creates. std
 // registers with c through c.AfterFunc, so it is canceled with c's error and cause before the
 // call that cancels c returns. Stdlib finds std through Done and Value and attaches derived
 // contexts to it directly, also through layers that do not cancel, such as context.WithValue, so
 // they are done when std is.
-type mockCtxView struct {
+type mockContext struct {
 	std context.Context
-	c   *mockCtx
+	c   *deadlineCtx
 }
 
-// mockCtxViewKey is the Value key under which a mockCtxView returns itself, so newMockCtx can find
+// mockContextKey is the Value key under which a mockContext returns itself, so newMockCtx can find
 // the nearest mock context behind layers such as context.WithValue.
-type mockCtxViewKey struct{}
+type mockContextKey struct{}
 
-func (v *mockCtxView) Deadline() (time.Time, bool) {
+func (v *mockContext) Deadline() (time.Time, bool) {
 	d, ok := v.c.Deadline()
-	v.c.mock.checkDeadlineRead(d)
+	v.c.mock.warnForeignDeadlineRead(d)
 	return d, ok
 }
 
-// checkDeadlineRead logs a warning through the TestingT, so that WithLogger does not hide it, at
+// warnForeignDeadlineRead logs a warning through the TestingT, so that WithLogger does not hide it, at
 // the first read of a mock deadline d from a package other than m.pkg and quartz. Code there
 // likely compares d with time.Now and fails with no hint of the cause, as net.Dialer fails with an
 // i/o timeout. Claiming the warning before logging also keeps a Logf that reads a mock deadline
 // from logging again. It must be called directly by the Deadline method that the reader called.
-func (m *Mock) checkDeadlineRead(d time.Time) {
+func (m *Mock) warnForeignDeadlineRead(d time.Time) {
 	if m.deadlineWarned.Load() {
 		return
 	}
 	reader := callerFunc(1)
-	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPrefix) {
+	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPkgPrefix) {
 		return
 	}
 	if !m.deadlineWarned.CompareAndSwap(false, true) {
@@ -268,7 +268,7 @@ func (m *Mock) checkDeadlineRead(d time.Time) {
 	// Name the call in m.pkg that reached the reader, which the test writer can find.
 	var via string
 	var pcs [64]uintptr
-	// Skip runtime.Callers, checkDeadlineRead, mockCtxView.Deadline, and the reader.
+	// Skip runtime.Callers, warnForeignDeadlineRead, mockContext.Deadline, and the reader.
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(4, pcs[:])])
 	for more := true; more; {
 		var f runtime.Frame
@@ -298,20 +298,20 @@ func (m *Mock) checkDeadlineRead(d time.Time) {
 // and that mock context, reaches c from a goroutine, as does one that happened before c
 // registered. Value is included because context.Cause reads the cause through it. A Done channel
 // obtained before the parent was canceled closes when that goroutine runs.
-func (v *mockCtxView) Done() <-chan struct{} {
+func (v *mockContext) Done() <-chan struct{} {
 	v.checkParent()
 	return v.std.Done()
 }
 
-func (v *mockCtxView) Value(key any) any {
-	if key == (mockCtxViewKey{}) {
+func (v *mockContext) Value(key any) any {
+	if key == (mockContextKey{}) {
 		return v
 	}
 	v.checkParent()
 	return v.std.Value(key)
 }
 
-func (v *mockCtxView) Err() error {
+func (v *mockContext) Err() error {
 	v.checkParent()
 	return v.std.Err()
 }
@@ -321,7 +321,7 @@ func (v *mockCtxView) Err() error {
 // canceled after context.WithCancel found c's Done open but before it called c.AfterFunc. Without
 // the wait, Err could return nil after the parent's cancel returned, because c.checkParent returns
 // at once while the parent's AfterFunc goroutine is canceling c.
-func (v *mockCtxView) checkParent() {
+func (v *mockContext) checkParent() {
 	v.c.checkParent()
 	select {
 	case <-v.c.done:
@@ -330,26 +330,26 @@ func (v *mockCtxView) checkParent() {
 	}
 }
 
-// Done, Err, and Value report c's own state without checking the parent; mockCtxView checks it.
-func (c *mockCtx) Done() <-chan struct{} {
+// Done, Err, and Value report c's own state without checking the parent; mockContext checks it.
+func (c *deadlineCtx) Done() <-chan struct{} {
 	return c.done
 }
 
-func (c *mockCtx) Value(key any) any {
+func (c *deadlineCtx) Value(key any) any {
 	return c.inner.Value(key)
 }
 
-func (c *mockCtx) Err() error {
+func (c *deadlineCtx) Err() error {
 	c.mock.mu.Lock()
 	defer c.mock.mu.Unlock()
 	return c.err
 }
 
-func (c *mockCtx) next() time.Time {
+func (c *deadlineCtx) next() time.Time {
 	return c.deadline
 }
 
-func (c *mockCtx) fire(_ time.Time) {
+func (c *deadlineCtx) fire(_ time.Time) {
 	c.cancel(context.DeadlineExceeded, c.cause)
 	// Advance().MustWait() waits for fire, so wait for mock descendants that other goroutines are
 	// still canceling.
@@ -359,7 +359,7 @@ func (c *mockCtx) fire(_ time.Time) {
 // checkParent cancels c if its parent is done. A canceled c returns without reading the parent:
 // cancel reads the parent again, and each read checks the grandparent the same way, so reading a
 // canceled chain of mock contexts would cost parent reads exponential in its depth.
-func (c *mockCtx) checkParent() {
+func (c *deadlineCtx) checkParent() {
 	select {
 	case <-c.done:
 		return
@@ -373,7 +373,7 @@ func (c *mockCtx) checkParent() {
 // cancel cancels c and the contexts registered with it, then unregisters them from their parents.
 // It matches stdlib cancelCtx.cancel(): a nil cause defaults to err. If the parent is already done,
 // its error and cause win, as they do when stdlib propagates cancellation.
-func (c *mockCtx) cancel(err, cause error) {
+func (c *deadlineCtx) cancel(err, cause error) {
 	var stops []func() bool
 	c.cancelTree(err, cause, &stops)
 	for _, stop := range stops {
@@ -388,7 +388,7 @@ func (c *mockCtx) cancel(err, cause error) {
 //
 // cancelTree takes mock.mu. It reads the parent's error and cause before that, because parent.Err()
 // also takes mock.mu when parent is a context from this Mock.
-func (c *mockCtx) cancelTree(err, cause error, stops *[]func() bool) {
+func (c *deadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 	if perr := c.parent.Err(); perr != nil {
 		err, cause = perr, context.Cause(c.parent)
 	}
@@ -422,7 +422,7 @@ func (c *mockCtx) cancelTree(err, cause error, stops *[]func() bool) {
 	// reading a child's parent can cancel an ancestor whose tree this goroutine is already running.
 	// A child behind a layer that does not cancel with c, such as context.WithoutCancel, is not
 	// part of it even when it is being canceled.
-	var pending []*mockCtx
+	var pending []*deadlineCtx
 	for _, child := range children {
 		// This goroutine calls Err and Value of the layers between c and child, here and through
 		// Cause in child.cancelTree, so they must not block. Stdlib calls a parent's Err and Value
@@ -452,7 +452,7 @@ func (c *mockCtx) cancelTree(err, cause error, stops *[]func() bool) {
 }
 
 // canceling reports whether c is canceled and its finished channel is still open.
-func (c *mockCtx) canceling() bool {
+func (c *deadlineCtx) canceling() bool {
 	select {
 	case <-c.finished:
 		return false
