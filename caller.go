@@ -1,0 +1,41 @@
+package quartz
+
+import (
+	"runtime"
+	"strings"
+)
+
+// callerFunc returns the name of the function skip frames above the caller of the function that
+// calls callerFunc, as runtime.Frame.Function reports it, or the empty string if there is none.
+// Inlined calls count as frames. Wrappers, such as those of promoted methods, do not.
+func callerFunc(skip int) string {
+	var pc [1]uintptr
+	// Skip runtime.Callers, callerFunc, and the function that calls callerFunc.
+	if runtime.Callers(skip+3, pc[:]) == 0 {
+		return ""
+	}
+	f, _ := runtime.CallersFrames(pc[:]).Next()
+	return f.Function
+}
+
+// funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
+// the empty string if fn has none. An external test package foo_test counts as package foo. The
+// linker escapes dots in the last path element, so the first dot after the last slash ends the
+// path.
+func funcPackage(fn string) string {
+	slash := strings.LastIndexByte(fn, '/')
+	dot := strings.IndexByte(fn[slash+1:], '.')
+	if dot < 0 {
+		return ""
+	}
+	return strings.TrimSuffix(fn[:slash+1+dot], "_test")
+}
+
+// quartzPrefix begins the name of each function in package quartz, as callerFunc reports it, and of
+// none in quartz_test.
+var quartzPrefix = func() string {
+	var pc [1]uintptr
+	runtime.Callers(1, pc[:])
+	f, _ := runtime.CallersFrames(pc[:]).Next()
+	return funcPackage(f.Function) + "."
+}()
