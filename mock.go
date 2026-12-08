@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -224,6 +226,41 @@ func (m *Mock) checkDoneContexts() {
 	for _, dc := range ctxs {
 		dc.checkParent()
 	}
+}
+
+// warnForeignDeadlineRead logs a warning through the TestingT, so that WithLogger does not hide it,
+// at the first read of a mock deadline d from a package other than m.pkg and quartz. Code there
+// likely compares d with time.Now and fails with no hint of the cause, as net.Dialer fails with an
+// i/o timeout. Claiming the warning before logging also keeps a Logf that reads a mock deadline
+// from logging again. It must be called directly by the Deadline method that the reader called.
+func (m *Mock) warnForeignDeadlineRead(d time.Time) {
+	if m.deadlineWarned.Load() {
+		return
+	}
+	reader := callerFunc(1)
+	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPkgPrefix) {
+		return
+	}
+	if !m.deadlineWarned.CompareAndSwap(false, true) {
+		return
+	}
+	// Name the call in m.pkg that reached the reader, which the test writer can find.
+	var via string
+	// Skip mockCtx.Deadline and the reader.
+	if f, ok := callerInPackage(2, m.pkg); ok {
+		via = fmt.Sprintf(", reached through %s (%s:%d),",
+			f.Function, filepath.Base(f.File), f.Line)
+	}
+	// A read that races the end of the test can pass this check just before the cleanup sets
+	// testEnded and log once no parent test is running either, where testing.T.Logf panics. The
+	// cleanup does not wait for a warning in progress, so that window remains.
+	if m.testEnded.Load() {
+		return
+	}
+	m.tb.Logf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
+		"time (%s), so code that compares it with time.Now sees it as already past. Keep mock "+
+		"contexts inside the code under test, and pass a context from the context package across "+
+		"package boundaries.", reader, via, d)
 }
 
 func (m *Mock) addEventLocked(e event) {

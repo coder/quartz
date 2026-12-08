@@ -18,6 +18,23 @@ func callerFunc(skip int) string {
 	return f.Function
 }
 
+// callerInPackage returns the first frame whose function is in package pkg, as funcPackage reports
+// it, starting skip frames above the caller of the function that calls callerInPackage, and whether
+// there is one. Inlined calls count as frames.
+func callerInPackage(skip int, pkg string) (runtime.Frame, bool) {
+	var pcs [64]uintptr
+	// Skip runtime.Callers, callerInPackage, and the function that calls callerInPackage.
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(skip+3, pcs[:])])
+	for more := true; more; {
+		var f runtime.Frame
+		f, more = frames.Next()
+		if funcPackage(f.Function) == pkg {
+			return f, true
+		}
+	}
+	return runtime.Frame{}, false
+}
+
 // funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
 // the empty string if fn has none. An external test package foo_test counts as package foo. The
 // linker escapes dots in the last path element, so the first dot after the last slash ends the
