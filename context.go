@@ -18,33 +18,44 @@ import (
 // NewMock or by a goroutine that outlived the test, is returned already canceled with this cause.
 var ErrMockClockTestEnded = errors.New("quartz: mock clock test ended")
 
-func (m *Mock) WithDeadline(parent context.Context, d time.Time, tags ...string) (context.Context, context.CancelFunc) {
-	c := newCall(clockFunctionWithDeadline, tags, withTime(d))
-	return m.newMockCtx(parent, c, nil, func() time.Time { return d })
+type mockDeadlineCtx struct {
+	mock   *Mock
+	parent context.Context
+
+	// causeCtx stores the cancellation cause so context.Cause() can find it via
+	// Value(&cancelCtxKey). Done() must NOT return causeCtx.Done(): stdlib's parentCancelCtx
+	// fast-path would then attach cancelCtx directly to causeCtx, and cancelCtx would read
+	// causeCtx's context.Canceled Err() on deadline fire instead of ours.
+	causeCtx    context.Context
+	causeCancel context.CancelCauseFunc
+	// deadline is when dc expires by itself. reportedDeadline is what Deadline returns: the earlier
+	// of deadline and the parent's deadline.
+	deadline         time.Time
+	reportedDeadline time.Time
+	// children holds the mock contexts registered through registerChild and is guarded by
+	// mock.mu. finished is closed once dc and every mock context canceled with it are canceled. It
+	// does not wait for cancel to unregister them from their parents.
+	children []*mockDeadlineCtx
+	finished chan struct{}
+
+	// Cause recorded when the deadline fires.
+	cause error
+
+	// err, done, afterFuncs, and stopParent are guarded by mock.mu. err and done are written
+	// together.
+	err        error
+	done       chan struct{}
+	afterFuncs []*afterFunc
+	stopParent func() bool
 }
 
-func (m *Mock) WithDeadlineCause(parent context.Context, d time.Time, cause error, tags ...string) (context.Context, context.CancelFunc) {
-	c := newCall(clockFunctionWithDeadlineCause, tags, withTime(d), withCause(cause))
-	return m.newMockCtx(parent, c, cause, func() time.Time { return d })
-}
-
-func (m *Mock) WithTimeout(parent context.Context, d time.Duration, tags ...string) (context.Context, context.CancelFunc) {
-	c := newCall(clockFunctionWithTimeout, tags, withDuration(d))
-	return m.newMockCtx(parent, c, nil, func() time.Time { return m.cur.Add(d) })
-}
-
-func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause error, tags ...string) (context.Context, context.CancelFunc) {
-	c := newCall(clockFunctionWithTimeoutCause, tags, withDuration(d), withCause(cause))
-	return m.newMockCtx(parent, c, cause, func() time.Time { return m.cur.Add(d) })
-}
-
-// newMockCtx creates the context for call. deadlineLocked is evaluated with m.mu held after any
-// traps release the call.
-func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
+// newMockDeadlineCtx returns a mockDeadlineCtx of m with parent and cause. Its deadline is set by
+// m.addDeadlineCtx.
+func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadlineCtx {
 	// causeCtx holds values and the cancellation cause. It does not inherit parent's cancellation,
 	// so only cancel() decides which error and cause the context reports.
 	causeCtx, causeCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	dc := &mockDeadlineCtx{
+	return &mockDeadlineCtx{
 		parent:      parent,
 		causeCtx:    causeCtx,
 		causeCancel: causeCancel,
@@ -53,21 +64,12 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		mock:        m,
 		done:        make(chan struct{}),
 	}
+}
 
-	m.mu.Lock()
-	m.matchCallLocked(call)
-	dc.deadline = deadlineLocked()
-	pastDeadline := !dc.deadline.After(m.cur)
-	// After the cleanup registered by NewMock has run, the cleanup below runs only after the
-	// caller's cleanup returns, or never if the test has finished, so cancel the context now.
-	testOver := m.testOver
-	if !pastDeadline {
-		m.addEventLocked(dc)
-	}
-	m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
-	close(call.complete)
-	m.mu.Unlock()
-
+// start cancels dc if its deadline has passed or the test is over, registers it with its parent,
+// and returns the mockCtx for dc and its cancel func.
+func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) (context.Context, context.CancelFunc) {
+	parent := dc.parent
 	// As in context.WithDeadline, a parent's earlier deadline is reported instead.
 	dc.reportedDeadline = dc.deadline
 	if pd, ok := parent.Deadline(); ok && pd.Before(dc.reportedDeadline) {
@@ -77,7 +79,7 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	if testOver {
 		dc.cancel(context.Canceled, ErrMockClockTestEnded)
 	} else if pastDeadline {
-		dc.cancel(context.DeadlineExceeded, cause)
+		dc.cancel(context.DeadlineExceeded, dc.cause)
 	}
 	var stop func() bool
 	// Register with the nearest mock context, also behind layers that forward Value such as
@@ -117,53 +119,6 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 		<-cancelCtx.Done()
 		cancelCtxCancel()
 	}
-}
-
-// checkDoneContexts cancels contexts whose parents are done, so their pending events do not block
-// Advance or show up in Peek.
-func (m *Mock) checkDoneContexts() {
-	m.mu.Lock()
-	var ctxs []*mockDeadlineCtx
-	for _, e := range m.all {
-		if dc, ok := e.(*mockDeadlineCtx); ok {
-			ctxs = append(ctxs, dc)
-		}
-	}
-	m.mu.Unlock()
-	for _, dc := range ctxs {
-		dc.checkParent()
-	}
-}
-
-type mockDeadlineCtx struct {
-	mock   *Mock
-	parent context.Context
-
-	// causeCtx stores the cancellation cause so context.Cause() can find it via
-	// Value(&cancelCtxKey). Done() must NOT return causeCtx.Done(): stdlib's parentCancelCtx
-	// fast-path would then attach cancelCtx directly to causeCtx, and cancelCtx would read
-	// causeCtx's context.Canceled Err() on deadline fire instead of ours.
-	causeCtx    context.Context
-	causeCancel context.CancelCauseFunc
-	// deadline is when dc expires by itself. reportedDeadline is what Deadline returns: the earlier
-	// of deadline and the parent's deadline.
-	deadline         time.Time
-	reportedDeadline time.Time
-	// children holds the mock contexts registered through registerChild and is guarded by
-	// mock.mu. finished is closed once dc and every mock context canceled with it are canceled. It
-	// does not wait for cancel to unregister them from their parents.
-	children []*mockDeadlineCtx
-	finished chan struct{}
-
-	// Cause recorded when the deadline fires.
-	cause error
-
-	// err, done, afterFuncs, and stopParent are guarded by mock.mu. err and done are written
-	// together.
-	err        error
-	done       chan struct{}
-	afterFuncs []*afterFunc
-	stopParent func() bool
 }
 
 // afterFunc gives each registration a pointer identity for stop to find; funcs are not comparable.

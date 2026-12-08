@@ -161,6 +161,71 @@ func (m *Mock) Until(t time.Time, tags ...string) time.Duration {
 	return t.Sub(m.cur)
 }
 
+func (m *Mock) WithDeadline(parent context.Context, d time.Time, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithDeadline, tags, withTime(d))
+	return m.newMockCtx(parent, c, nil, func() time.Time { return d })
+}
+
+func (m *Mock) WithDeadlineCause(parent context.Context, d time.Time, cause error, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithDeadlineCause, tags, withTime(d), withCause(cause))
+	return m.newMockCtx(parent, c, cause, func() time.Time { return d })
+}
+
+func (m *Mock) WithTimeout(parent context.Context, d time.Duration, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithTimeout, tags, withDuration(d))
+	return m.newMockCtx(parent, c, nil, func() time.Time { return m.cur.Add(d) })
+}
+
+func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause error, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithTimeoutCause, tags, withDuration(d), withCause(cause))
+	return m.newMockCtx(parent, c, cause, func() time.Time { return m.cur.Add(d) })
+}
+
+// newMockCtx creates the context for call. deadlineLocked is evaluated with m.mu held after any
+// traps release the call.
+func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
+	dc := newMockDeadlineCtx(m, parent, cause)
+	pastDeadline, testOver := m.addDeadlineCtx(dc, call, deadlineLocked)
+	return dc.start(pastDeadline, testOver)
+}
+
+// addDeadlineCtx matches call against the traps, sets the deadline of dc, schedules dc to fire at
+// it, and cancels dc when the test ends. It reports whether the deadline has already passed, so dc
+// is not scheduled, and whether the test is over.
+func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked func() time.Time) (pastDeadline, testOver bool) {
+	m.mu.Lock()
+	m.matchCallLocked(call)
+	dc.deadline = deadlineLocked()
+	pastDeadline = !dc.deadline.After(m.cur)
+	// After the cleanup registered by NewMock has run, the cleanup below runs only after the
+	// caller's cleanup returns, or never if the test has finished, so start cancels the context
+	// now.
+	testOver = m.testOver
+	if !pastDeadline {
+		m.addEventLocked(dc)
+	}
+	m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
+	close(call.complete)
+	m.mu.Unlock()
+	return pastDeadline, testOver
+}
+
+// checkDoneContexts cancels contexts whose parents are done, so their pending events do not block
+// Advance or show up in Peek.
+func (m *Mock) checkDoneContexts() {
+	m.mu.Lock()
+	var ctxs []*mockDeadlineCtx
+	for _, e := range m.all {
+		if dc, ok := e.(*mockDeadlineCtx); ok {
+			ctxs = append(ctxs, dc)
+		}
+	}
+	m.mu.Unlock()
+	for _, dc := range ctxs {
+		dc.checkParent()
+	}
+}
+
 func (m *Mock) addEventLocked(e event) {
 	m.all = append(m.all, e)
 	m.recomputeNextLocked()
