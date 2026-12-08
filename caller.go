@@ -31,8 +31,8 @@ func funcPackage(fn string) string {
 	return strings.TrimSuffix(fn[:slash+1+dot], "_test")
 }
 
-// quartzPkgPrefix begins the name of each function in package quartz, as callerFunc reports it, and of
-// none in quartz_test.
+// quartzPkgPrefix begins the name of each function in package quartz, as callerFunc reports it, and
+// of none in quartz_test.
 var quartzPkgPrefix = func() string {
 	var pc [1]uintptr
 	runtime.Callers(1, pc[:])
