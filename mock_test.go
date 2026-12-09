@@ -729,6 +729,11 @@ func (c lockingErrCtx) Err() error {
 	return c.Context.Err()
 }
 
+// clockError reads the clock in Error.
+type clockError struct{ clock quartz.Clock }
+
+func (e clockError) Error() string { return "timed out at " + e.clock.Now().String() }
+
 func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
 	t.Parallel()
 
@@ -743,6 +748,11 @@ func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			cancelParent()
+		},
+		// NewMock(t) logs each call through t, which formats the cause.
+		"CauseErrorCallsMock": func(t *testing.T, mClock *quartz.Mock) {
+			_, cancel := mClock.WithTimeoutCause(context.Background(), time.Hour, clockError{mClock})
+			cancel()
 		},
 	}
 	for name, run := range tests {

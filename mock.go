@@ -773,9 +773,10 @@ type apiCall struct {
 	Cause    error
 	Tags     []string
 
-	fn       clockFunction
-	releases sync.WaitGroup
-	complete chan struct{}
+	fn        clockFunction
+	causeText string // Cause formatted by withCause
+	releases  sync.WaitGroup
+	complete  chan struct{}
 }
 
 func (a *apiCall) String() string {
@@ -807,11 +808,11 @@ func (a *apiCall) String() string {
 	case clockFunctionWithDeadline:
 		return fmt.Sprintf("WithDeadline(<ctx>, %s, %v)", a.Time, a.Tags)
 	case clockFunctionWithDeadlineCause:
-		return fmt.Sprintf("WithDeadlineCause(<ctx>, %s, cause=%v, %v)", a.Time, a.Cause, a.Tags)
+		return fmt.Sprintf("WithDeadlineCause(<ctx>, %s, cause=%s, %v)", a.Time, a.causeText, a.Tags)
 	case clockFunctionWithTimeout:
 		return fmt.Sprintf("WithTimeout(<ctx>, %s, %v)", a.Duration, a.Tags)
 	case clockFunctionWithTimeoutCause:
-		return fmt.Sprintf("WithTimeoutCause(<ctx>, %s, cause=%v, %v)", a.Duration, a.Cause, a.Tags)
+		return fmt.Sprintf("WithTimeoutCause(<ctx>, %s, cause=%s, %v)", a.Duration, a.causeText, a.Tags)
 	default:
 		return fmt.Sprintf("Unknown clockFunction(%d)", a.fn)
 	}
@@ -870,9 +871,12 @@ func withDuration(d time.Duration) callArg {
 	}
 }
 
+// withCause formats err when the call is made, before it takes Mock.mu: the Logger formats the call
+// with Mock.mu held, and err's Error method may call the Mock.
 func withCause(err error) callArg {
 	return func(c *apiCall) {
 		c.Cause = err
+		c.causeText = fmt.Sprint(err)
 	}
 }
 
