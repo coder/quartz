@@ -685,8 +685,9 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	mClock := quartz.NewMock(t)
 	root, cancelRoot := mClock.WithTimeout(context.Background(), time.Hour)
 	detached, cancelDetached := mClock.WithTimeout(context.WithoutCancel(root), time.Hour)
+	// The layer's Done is not detached's, so canceling detached reads the layer's Err.
 	layer := &blockingErrCtx{
-		Context: detached,
+		Context: context.WithoutCancel(detached),
 		arm:     make(chan struct{}, 1),
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
@@ -713,6 +714,42 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	<-detachedDone
 	if err := kept.Err(); err != nil {
 		t.Fatalf("expected the other context behind WithoutCancel to stay live, got %v", err)
+	}
+}
+
+// lockingErrCtx is a layer whose Err takes mu.
+type lockingErrCtx struct {
+	context.Context
+	mu *sync.Mutex
+}
+
+func (c lockingErrCtx) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Context.Err()
+}
+
+func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(t *testing.T, mClock *quartz.Mock){
+		// Stdlib cancels a child of a layer over a cancelCtx without calling the layer's Err, so code
+		// may cancel while it holds a lock that Err takes.
+		"CancelHoldingLayerLock": func(t *testing.T, mClock *quartz.Mock) {
+			var mu sync.Mutex
+			parent, cancelParent := mClock.WithTimeout(context.Background(), time.Hour)
+			_, cancel := mClock.WithTimeout(lockingErrCtx{Context: parent, mu: &mu}, time.Hour)
+			t.Cleanup(cancel)
+			mu.Lock()
+			defer mu.Unlock()
+			cancelParent()
+		},
+	}
+	for name, run := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			run(t, quartz.NewMock(t))
+		})
 	}
 }
 

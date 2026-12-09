@@ -28,6 +28,7 @@ type mockDeadlineCtx struct {
 
 	deadline         time.Time // set by Mock.addDeadlineCtx
 	reportedDeadline time.Time // min(deadline, parent's deadline), set by start
+	direct           bool      // parent.Done is that of the mock ancestor, set by start
 	// children is guarded by mock.mu. finished closes once dc and its mock descendants are
 	// canceled, without waiting for parent stop calls.
 	children []*mockDeadlineCtx
@@ -74,6 +75,7 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) (context.Context, 
 	p, ok := parent.Value(mockCtxKey{}).(*mockCtx)
 	switch {
 	case ok && parent.Done() == p.cancelCtx.Done():
+		dc.direct = true
 		stop = p.deadlineCtx.registerChild(dc)
 	case ok:
 		stopChild, stopAfterFunc := p.deadlineCtx.registerChild(dc), context.AfterFunc(parent, dc.checkParent)
@@ -243,6 +245,11 @@ func (dc *mockDeadlineCtx) checkParent() {
 }
 
 func (dc *mockDeadlineCtx) cancel(err, cause error) {
+	// Read parent before acquiring mock.mu: parent.Err() takes mock.mu if parent is from this Mock.
+	// If parent is already done, its error and cause win.
+	if perr := dc.parent.Err(); perr != nil {
+		err, cause = perr, context.Cause(dc.parent)
+	}
 	var stops []func() bool
 	dc.cancelTree(err, cause, &stops)
 	for _, stop := range stops {
@@ -253,11 +260,6 @@ func (dc *mockDeadlineCtx) cancel(err, cause error) {
 // cancelTree cancels dc and its descendants, closing finished once all of them are canceled. Parent
 // stop functions are deferred to stops so slow or blocking user parents cannot delay finished.
 func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
-	// Read parent before acquiring mock.mu: parent.Err() takes mock.mu if parent is from this Mock.
-	// If parent is already done, its error and cause win.
-	if perr := dc.parent.Err(); perr != nil {
-		err, cause = perr, context.Cause(dc.parent)
-	}
 	if cause == nil {
 		cause = err
 	}
@@ -284,13 +286,20 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 	}
 	var pending []*mockDeadlineCtx
 	for _, child := range children {
-		// Skip children behind context.WithoutCancel (their parent is still live). Note: this call
-		// and child.cancelTree's Cause call invoke Err/Value on any Context layer between dc and
-		// child while waiters block on finished, so such layers must not block in Err or Value.
-		if child.parent.Err() == nil {
-			continue
+		if child.direct {
+			// As stdlib cancels a child of a layer over a cancelCtx, cancel child with dc's error
+			// and cause without calling the layers between them.
+			child.cancelTree(err, cause, stops)
+		} else {
+			// Skip children behind context.WithoutCancel (their parent is still live). Note: these
+			// Err and Cause calls invoke Err/Value on any Context layer between dc and child while
+			// waiters block on finished, so such layers must not block in Err or Value.
+			perr := child.parent.Err()
+			if perr == nil {
+				continue
+			}
+			child.cancelTree(perr, context.Cause(child.parent), stops)
 		}
-		child.cancelTree(context.Canceled, nil, stops)
 		if child.canceling() {
 			// Another goroutine is canceling child; defer waiting so we cannot deadlock.
 			pending = append(pending, child)
