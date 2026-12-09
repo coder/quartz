@@ -29,16 +29,13 @@ type TestingT interface {
 // Mock is the testing implementation of Clock.  It tracks a time that monotonically increases
 // during a test, triggering any timers or tickers automatically.
 type Mock struct {
-	tb       TestingT
-	logger   Logger
-	mu       sync.Mutex
-	testOver bool
-	// pkg is the package that called NewMock, as funcPackage reports it. deadlineWarned is set by
-	// the first read of a mock deadline from another package, and testEnded by NewMock's cleanup;
-	// see warnForeignDeadlineRead.
-	pkg            string
-	deadlineWarned atomic.Bool
-	testEnded      atomic.Bool
+	tb             TestingT
+	logger         Logger
+	mu             sync.Mutex
+	testOver       bool
+	pkg            string      // package that called NewMock (foo_test -> foo); read without mu
+	deadlineWarned atomic.Bool // guards single foreign deadline-read warning
+	testEnded      atomic.Bool // set by NewMock's cleanup; read without mu
 
 	// cur is the current time
 	cur time.Time
@@ -183,25 +180,20 @@ func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause e
 	return m.newMockCtx(parent, c, cause, func() time.Time { return m.cur.Add(d) })
 }
 
-// newMockCtx creates the context for call. deadlineLocked is evaluated with m.mu held after any
-// traps release the call.
+// newMockCtx creates a mock context. deadlineLocked runs under m.mu after traps release call.
 func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
 	dc := newMockDeadlineCtx(m, parent, cause)
 	pastDeadline, testOver := m.addDeadlineCtx(dc, call, deadlineLocked)
 	return dc.start(pastDeadline, testOver)
 }
 
-// addDeadlineCtx matches call against the traps, sets the deadline of dc, schedules dc to fire at
-// it, and cancels dc when the test ends. It reports whether the deadline has already passed, so dc
-// is not scheduled, and whether the test is over.
 func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked func() time.Time) (pastDeadline, testOver bool) {
 	m.mu.Lock()
 	m.matchCallLocked(call)
 	dc.deadline = deadlineLocked()
 	pastDeadline = !dc.deadline.After(m.cur)
-	// After the cleanup registered by NewMock has run, the cleanup below runs only after the
-	// caller's cleanup returns, or never if the test has finished, so start cancels the context
-	// now.
+	// If NewMock's cleanup already ran, the Cleanup registered below may never run, so start
+	// cancels dc immediately when testOver is true.
 	testOver = m.testOver
 	if !pastDeadline {
 		m.addEventLocked(dc)
@@ -212,8 +204,7 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	return pastDeadline, testOver
 }
 
-// checkDoneContexts cancels contexts whose parents are done, so their pending events do not block
-// Advance or show up in Peek.
+// checkDoneContexts cancels contexts whose parents are done so they do not block Advance or Peek.
 func (m *Mock) checkDoneContexts() {
 	m.mu.Lock()
 	var ctxs []*mockDeadlineCtx
@@ -228,32 +219,28 @@ func (m *Mock) checkDoneContexts() {
 	}
 }
 
-// warnForeignDeadlineRead logs a warning through the TestingT, so that WithLogger does not hide it,
-// at the first read of a mock deadline d from a package other than m.pkg and quartz. Code there
-// likely compares d with time.Now and fails with no hint of the cause, as net.Dialer fails with an
-// i/o timeout. Claiming the warning before logging also keeps a Logf that reads a mock deadline
-// from logging again. It must be called directly by the Deadline method that the reader called.
+// warnForeignDeadlineRead logs one warning per Mock via m.tb (bypassing WithLogger) on the first
+// Deadline read from outside m.pkg and quartz. Must be called directly from mockCtx.Deadline with
+// no locks held.
 func (m *Mock) warnForeignDeadlineRead(d time.Time) {
 	if m.deadlineWarned.Load() {
 		return
 	}
-	reader := callerFunc(1)
+	reader := callerFunc(1) // skip mockCtx.Deadline
 	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPkgPrefix) {
 		return
 	}
+	// Claim before logging so a Logf that reads a mock deadline cannot recurse into logging again.
 	if !m.deadlineWarned.CompareAndSwap(false, true) {
 		return
 	}
-	// Name the call in m.pkg that reached the reader, which the test writer can find.
 	var via string
-	// Skip mockCtx.Deadline and the reader.
-	if f, ok := callerInPackage(2, m.pkg); ok {
+	if f, ok := callerInPackage(2, m.pkg); ok { // skip mockCtx.Deadline and reader
 		via = fmt.Sprintf(", reached through %s (%s:%d),",
 			f.Function, filepath.Base(f.File), f.Line)
 	}
-	// A read that races the end of the test can pass this check just before the cleanup sets
-	// testEnded and log once no parent test is running either, where testing.T.Logf panics. The
-	// cleanup does not wait for a warning in progress, so that window remains.
+	// Best-effort guard: a read racing test exit can still hit testing.T.Logf after all parent
+	// tests finish, which panics, since cleanup does not wait for an in-flight warning.
 	if m.testEnded.Load() {
 		return
 	}

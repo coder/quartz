@@ -329,8 +329,6 @@ func TestTickerFunc_LongCallback(t *testing.T) {
 	w.MustWait(testCtx)
 }
 
-// TestTickerFunc_MockContextCanceled tests that TickerFunc exits when its context, created by the
-// same Mock, is canceled. If it deadlocks, go test -timeout reports it by naming this test.
 func TestTickerFunc_MockContextCanceled(t *testing.T) {
 	t.Parallel()
 	mClock := quartz.NewMock(t)
@@ -343,8 +341,6 @@ func TestTickerFunc_MockContextCanceled(t *testing.T) {
 	}
 }
 
-// A mock context expires when Advance reaches its deadline. By the time MustWait returns, it and
-// the contexts derived from it report DeadlineExceeded and the deadline's cause.
 func TestWithTimeout_FiresOnAdvance(t *testing.T) {
 	t.Parallel()
 
@@ -410,9 +406,7 @@ func TestWithTimeout_CancelCancelsDerived(t *testing.T) {
 	}
 }
 
-// Canceling a chain of mock contexts reads each context's parent a bounded number of times. If the
-// reads grow exponentially with the chain's depth, cancel hangs, and go test -timeout reports it by
-// naming this test.
+// Guards against exponential parent reads when canceling a deep chain of mock contexts.
 func TestWithTimeout_CancelDeepMockChain(t *testing.T) {
 	t.Parallel()
 
@@ -433,14 +427,11 @@ func TestWithTimeout_CancelDeepMockChain(t *testing.T) {
 
 type ctxKey struct{}
 
-// embeddingCtx is a user-defined context that embeds its parent, as wrappers in logging and tracing
-// libraries do.
 type embeddingCtx struct{ context.Context }
 
-// descendants returns contexts derived from ctx directly and through layers that do not cancel,
-// each done before the call that cancels ctx returns. The Mock cases derive a mock context and
-// return a stdlib context derived from it: reading the mock context itself would check its parent
-// and cancel it, hiding a missed notification.
+// descendants returns stdlib contexts derived from ctx through various wrappers, all canceled
+// synchronously with ctx. Mock cases return a stdlib child of the mock context because reading the
+// mock context directly would check its parent and mask a missed notification.
 func descendants(
 	t *testing.T, mClock *quartz.Mock, ctx context.Context,
 ) map[string]context.Context {
@@ -465,17 +456,15 @@ func descendants(
 	}
 }
 
-// stallingParent is a parent whose Done never closes and whose AfterFunc stop function blocks until
-// release is closed. A mock context calls that stop function while it is being canceled, so a test
-// can act while another goroutine is canceling it. Canceling the embedded context makes Err and
-// Cause report the parent done, but p never calls the functions passed to its AfterFunc.
+// stallingParent blocks in its AfterFunc stop function until release is closed, letting a test
+// pause a cancellation mid-flight. Its Done channel never closes so callbacks never fire.
 type stallingParent struct {
 	context.Context
 	stopping chan struct{}
 	release  chan struct{}
 }
 
-// Done is not nil, so contexts derived from p register through AfterFunc.
+// Non-nil Done forces derived contexts to register via AfterFunc.
 func (*stallingParent) Done() <-chan struct{} { return make(chan struct{}) }
 
 func (p *stallingParent) AfterFunc(func()) func() bool {
@@ -486,9 +475,8 @@ func (p *stallingParent) AfterFunc(func()) func() bool {
 	}
 }
 
-// When cancel is called while another goroutine is canceling the context and is blocked in the
-// parent of the context or of a mock context derived from it, cancel does not wait for that parent,
-// and the context and its derived contexts report that goroutine's error and cause.
+// cancel must not block on a concurrent cancellation stalled in a parent's stop function, yet the
+// context and its descendants must already reflect that cancellation's error and cause.
 func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 	t.Parallel()
 
@@ -501,13 +489,9 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 		return func() { w.MustWait(testCtx) }
 	}
 	tests := map[string]struct {
-		// startCanceling starts canceling the context on another goroutine and returns a function
-		// that waits for that goroutine.
 		startCanceling func(testCtx context.Context, mClock *quartz.Mock,
 			cancel context.CancelFunc, cancelParent context.CancelCauseFunc) (wait func())
-		// stallDescendant puts the stalling parent between the context and a mock context derived
-		// from it, so the cancellation blocks while it unregisters that mock context instead.
-		stallDescendant bool
+		stallDescendant bool // place stallingParent under ctx to stall unregistering a descendant
 		wantErr         error
 		wantCause       error
 	}{
@@ -522,7 +506,6 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 			wantErr:         context.DeadlineExceeded,
 			wantCause:       deadlineCause,
 		},
-		// The first cancel finds the parent done and takes its error and cause.
 		"ParentCanceled": {
 			startCanceling: func(_ context.Context, _ *quartz.Mock,
 				cancel context.CancelFunc, cancelParent context.CancelCauseFunc,
@@ -553,7 +536,7 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 				release:  make(chan struct{}),
 			}
 			release := sync.OnceFunc(func() { close(parent.release) })
-			// Without the release, a failure before it would leave the test's cleanup blocked.
+			// Ensure test cleanup cannot block if the test fails early.
 			defer release()
 			var ctx, derivedParent context.Context
 			var cancel context.CancelFunc
@@ -577,10 +560,8 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 			case <-testCtx.Done():
 				t.Fatal("timed out waiting for the cancellation to stop the parent registration")
 			}
-			// If cancel waits for the stalled goroutine, go test -timeout reports it by naming this
-			// test.
 			cancel()
-			// Read while the other goroutine is still in the parent's stop function.
+			// Snapshot while the other goroutine is still blocked in parent's stop.
 			ctxErr, ctxCause := ctx.Err(), context.Cause(ctx)
 			childErr, childCause := child.Err(), context.Cause(child)
 			release()
@@ -598,21 +579,15 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 	}
 }
 
-// When cancel or the expiry's MustWait returns, the mock contexts derived from the context and
-// their descendants are done, also those that another goroutine is still canceling.
 func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
-		// layer returns the parent of one chain of mock contexts derived from ctx.
-		layer func(t *testing.T, ctx context.Context) context.Context
-		// expire advances the clock to ctx's deadline and returns the expiry's waiter once the call
-		// under test has returned.
+		layer  func(t *testing.T, ctx context.Context) context.Context
 		expire func(t *testing.T, testCtx context.Context, mClock *quartz.Mock,
 			ctx context.Context, cancel context.CancelFunc) quartz.AdvanceWaiter
 	}{
-		// ctx.Done closes before the expiry cancels the mock contexts, and with many of them the
-		// expiry is still canceling when cancel is called.
+		// Race cancel() against an in-flight expiry canceling many mock descendants.
 		"Cancel": {
 			layer: func(_ *testing.T, ctx context.Context) context.Context { return ctx },
 			expire: func(t *testing.T, testCtx context.Context, mClock *quartz.Mock,
@@ -628,8 +603,7 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 				return w
 			},
 		},
-		// The expiry cancels each layer, which starts a stdlib goroutine that cancels the chain
-		// derived from the layer, so the expiry finds some chains already being canceled.
+		// Canceling each stdlib layer starts a goroutine that races the expiry on the chain below.
 		"MustWait": {
 			layer: func(t *testing.T, ctx context.Context) context.Context {
 				layer, cancel := context.WithCancel(ctx)
@@ -655,8 +629,6 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 			deadlineCause := errors.New("deadline cause")
 			ctx, cancel := mClock.WithTimeoutCause(context.Background(), time.Second, deadlineCause)
 			defer cancel()
-			// The chains are long enough that the call under test usually returns while one is
-			// still being canceled if it does not wait for it.
 			var derived []context.Context
 			for range 20 {
 				parent := tt.layer(t, ctx)
@@ -687,9 +659,7 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	}
 }
 
-// blockingErrCtx is a layer whose Err blocks after a token is sent on arm: the next call closes
-// entered and returns only after release is closed, so a test can hold a cancellation in progress
-// where it reads the layer.
+// blockingErrCtx blocks one Err call (after arm receives) until release is closed.
 type blockingErrCtx struct {
 	context.Context
 	arm     chan struct{}
@@ -707,10 +677,6 @@ func (p *blockingErrCtx) Err() error {
 	return p.Context.Err()
 }
 
-// A mock context behind context.WithoutCancel is not part of its ancestor's cancellation, so a
-// stalled cancellation of that detached subtree does not delay canceling the ancestor. The layer's
-// Err blocks, which mock contexts do not support, only to hold the detached cancellation in
-// progress: canceling the ancestor never reads that layer.
 func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -730,7 +696,7 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	kept, cancelKept := mClock.WithTimeout(context.WithoutCancel(root), time.Hour)
 	defer cancelKept()
 
-	// Hold the detached context's cancellation where it reads layer.
+	// Pause cancelDetached mid-flight so cancelRoot would block if it waited on detached subtrees.
 	layer.arm <- struct{}{}
 	detachedDone := make(chan struct{})
 	go func() {
@@ -742,8 +708,6 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	case <-testCtx.Done():
 		t.Fatal("timed out waiting for the detached cancellation to read the layer")
 	}
-	// If cancelRoot waits for the detached cancellation, go test -timeout reports it by naming this
-	// test.
 	cancelRoot()
 	close(layer.release)
 	<-detachedDone
@@ -755,21 +719,15 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 func TestWithDeadline_Deadline(t *testing.T) {
 	t.Parallel()
 
-	// Each row runs a test that calls NewMock through newMock and reads the deadline of the context
-	// from withDeadline twice through read. The first read from a package other than the one that
-	// called NewMock, its _test pair, and quartz is logged at once.
 	tests := []struct {
-		name    string
-		newMock func(quartz.TestingT) *quartz.Mock
-		// withDeadline returns a context whose deadline is want.
+		name         string
+		newMock      func(quartz.TestingT) *quartz.Mock
 		withDeadline func(clock quartz.Clock, want time.Time) (context.Context, context.CancelFunc)
 		read         func(context.Context) (time.Time, bool)
-		// wantReader is the function that the warning names, or empty if nothing may be logged.
-		wantReader string
+		wantReader   string // expected reader in warning, or "" if no warning
 	}{
 		{"TestPackage", quartz.NewMock, withDeadline, readDeadline, ""},
-		// Reads from package quartz are always allowed, so the pairing shows with NewMock called
-		// from quartz, the package under test, and the read from this package.
+		// Exercise foo/foo_test pairing with NewMock in quartz and the read in quartz_test.
 		{"PackageUnderTest", quartz.NewMockFromQuartz, withDeadline, readDeadline, ""},
 		{
 			"OtherPackage", quartz.NewMock, withDeadline, otherpkg.ReadDeadline,
@@ -779,11 +737,11 @@ func TestWithDeadline_Deadline(t *testing.T) {
 			"ContextPackage", quartz.NewMock, withDeadline, readThroughWithTimeout,
 			"context.WithDeadlineCause",
 		},
-		// A parent's earlier deadline is reported, as context.WithDeadline does. The Mock reads it
-		// from package quartz, which must not be logged when another package called NewMock.
 		{"EarlierParent", quartz.NewMock, underEarlierParent, readDeadline, ""},
 		{"EarlierParentWithValue", quartz.NewMock, underEarlierParentWithValue, readDeadline, ""},
 		{"EarlierContextParent", quartz.NewMock, underEarlierContextParent, readDeadline, ""},
+		// start reads parent.Deadline() from package quartz, which must not warn even when NewMock
+		// was called from another package.
 		{
 			"EarlierParentNewMockInOtherPackage", otherpkg.NewMock, underEarlierParent,
 			otherpkg.ReadDeadline, "",
@@ -809,7 +767,6 @@ func TestWithDeadline_Deadline(t *testing.T) {
 				}
 			}
 
-			// Checked before the test's cleanups run, so a warning must be logged at the read.
 			logged := tb.logged()
 			if tt.wantReader == "" {
 				if len(logged) > 0 {
@@ -832,8 +789,6 @@ func withDeadline(clock quartz.Clock, d time.Time) (context.Context, context.Can
 	return clock.WithDeadline(context.Background(), d)
 }
 
-// underEarlierParent returns a context that expires an hour after d, under a parent that expires
-// at d.
 func underEarlierParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	parent, cancelParent := clock.WithDeadline(context.Background(), d)
 	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
@@ -843,8 +798,6 @@ func underEarlierParent(clock quartz.Clock, d time.Time) (context.Context, conte
 	}
 }
 
-// underEarlierParentWithValue returns a context that expires an hour after d, under
-// context.WithValue of a parent that expires at d.
 func underEarlierParentWithValue(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	parent, cancelParent := clock.WithDeadline(context.Background(), d)
 	ctx, cancel := clock.WithDeadline(context.WithValue(parent, ctxKey{}, "v"), d.Add(time.Hour))
@@ -854,8 +807,6 @@ func underEarlierParentWithValue(clock quartz.Clock, d time.Time) (context.Conte
 	}
 }
 
-// underEarlierContextParent returns a context that expires an hour after d, under a parent from
-// the context package whose wall-clock deadline is d.
 func underEarlierContextParent(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	parent, cancelParent := context.WithDeadline(context.Background(), d)
 	ctx, cancel := clock.WithDeadline(parent, d.Add(time.Hour))
@@ -865,8 +816,6 @@ func underEarlierContextParent(clock quartz.Clock, d time.Time) (context.Context
 	}
 }
 
-// underEarlierParentWithoutCancel returns a context that expires at d, under
-// context.WithoutCancel of a parent that expires a minute earlier.
 func underEarlierParentWithoutCancel(clock quartz.Clock, d time.Time) (context.Context, context.CancelFunc) {
 	parent, cancelParent := clock.WithDeadline(context.Background(), d.Add(-time.Minute))
 	ctx, cancel := clock.WithDeadline(context.WithoutCancel(parent), d)
@@ -880,15 +829,12 @@ func readDeadline(ctx context.Context) (time.Time, bool) {
 	return ctx.Deadline()
 }
 
-// readThroughWithTimeout reads ctx's deadline through context.WithTimeout, which reads it to
-// compare it with its own timeout.
 func readThroughWithTimeout(ctx context.Context) (time.Time, bool) {
 	ctx, cancel := context.WithTimeout(ctx, time.Hour)
 	defer cancel()
 	return ctx.Deadline()
 }
 
-// recordingTB records what the Mock logs through its TestingT.
 type recordingTB struct {
 	testing.TB
 	mu    sync.Mutex
@@ -936,8 +882,7 @@ func TestWithTimeout_CancelIsIdempotentAndRemovesEvent(t *testing.T) {
 func TestWithTimeout_ParentCanceled(t *testing.T) {
 	t.Parallel()
 
-	// Each subtest observes the parent's cancellation through one path only, because every path
-	// also cancels the mock contexts and would hide a gap in the others.
+	// Each subtest checks one path in isolation, since each path also cancels the mock contexts.
 	observe := map[string]func(t *testing.T, mClock *quartz.Mock, ctxs []context.Context){
 		"Err": func(t *testing.T, _ *quartz.Mock, ctxs []context.Context) {
 			for i, ctx := range ctxs {
@@ -968,7 +913,6 @@ func TestWithTimeout_ParentCanceled(t *testing.T) {
 			}
 		},
 		"Advance": func(t *testing.T, mClock *quartz.Mock, _ []context.Context) {
-			// The canceled contexts must not block advancing past their old deadline.
 			testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer testCancel()
 			mClock.Advance(2 * time.Hour).MustWait(testCtx)
@@ -994,8 +938,7 @@ func TestWithTimeout_ParentCanceled(t *testing.T) {
 			t.Parallel()
 			mClock := quartz.NewMock(t)
 			parent, parentCancel := context.WithCancel(context.Background())
-			// The parent's cancel starts a goroutine for each mock context, so with many of them
-			// the observer reads some while their goroutine is still canceling them.
+			// Use many contexts so some are still canceling via AfterFunc goroutines when observed.
 			var ctxs []context.Context
 			for range 200 {
 				ctx, cancel := mClock.WithTimeout(parent, time.Hour)
@@ -1003,16 +946,12 @@ func TestWithTimeout_ParentCanceled(t *testing.T) {
 				ctxs = append(ctxs, ctx)
 			}
 
-			// As with stdlib contexts, the cancellation is visible as soon as parentCancel returns.
 			parentCancel()
 			fn(t, mClock, ctxs)
 		})
 	}
 }
 
-// When a parent that is not a mock context is canceled, a mock context learns of it on another
-// goroutine, so a Done channel obtained before, and the Done of a derived context, close a moment
-// later.
 func TestWithTimeout_ParentCanceledClosesDone(t *testing.T) {
 	t.Parallel()
 
@@ -1020,8 +959,8 @@ func TestWithTimeout_ParentCanceledClosesDone(t *testing.T) {
 		"Stdlib": func(*testing.T, *quartz.Mock) (context.Context, context.CancelFunc) {
 			return context.WithCancel(context.Background())
 		},
-		// The stdlib layer can be canceled without the mock context behind it, so the child must
-		// also register with the layer.
+		// Canceling an intermediate stdlib layer must cancel the mock child even if the mock
+		// ancestor is still live.
 		"WithCancelOfMock": func(
 			t *testing.T, mClock *quartz.Mock,
 		) (context.Context, context.CancelFunc) {
@@ -1057,7 +996,6 @@ func TestWithTimeout_ParentCanceledClosesDone(t *testing.T) {
 	}
 }
 
-// A context created from a done parent reports the parent's error and cause, as stdlib children do.
 func TestWithTimeout_ParentAlreadyDone(t *testing.T) {
 	t.Parallel()
 
@@ -1074,8 +1012,6 @@ func TestWithTimeout_ParentAlreadyDone(t *testing.T) {
 			},
 			wantErr: context.Canceled,
 		},
-		// If creating a context from a done context of the same Mock deadlocks, go test -timeout
-		// reports it by naming this subtest.
 		"Mock": {
 			newParent: func(t *testing.T, mClock *quartz.Mock) context.Context {
 				ctx, cancel := mClock.WithTimeoutCause(context.Background(), 0, cause)
@@ -1115,8 +1051,6 @@ func TestWithTimeout_ParentDeadlineExceeded(t *testing.T) {
 
 	select {
 	case <-ctx.Done():
-		// A wall-clock parent deadline must still cancel mock-clock children. This keeps test
-		// timeout guards effective when mock time is stalled.
 	case <-testCtx.Done():
 		t.Fatal("timeout waiting for parent deadline")
 	}
@@ -1137,7 +1071,6 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 			ctx, cancel := mClock.WithTimeout(context.Background(), d)
 			defer cancel()
 
-			// As with stdlib contexts, the context is done when WithTimeout returns.
 			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				t.Fatalf("expected DeadlineExceeded, got %v", ctx.Err())
 			}
@@ -1148,16 +1081,11 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 	}
 }
 
-// A context created after the cleanup registered by NewMock has run might never be canceled by a
-// cleanup, so it must be done when it is returned.
 func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 	t.Parallel()
 
-	// Each case creates a context after that cleanup has run and returns the error and cause the
-	// context had when WithTimeout returned. Inner is not parallel, so it and its cleanups finish
-	// before t.Run returns.
+	// Inner subtests are non-parallel so they and their cleanups finish before t.Run returns.
 	tests := map[string]func(t *testing.T) (err, cause error){
-		// A goroutine that outlives its test.
 		"AfterTest": func(t *testing.T) (err, cause error) {
 			var mClock *quartz.Mock
 			t.Run("Inner", func(t *testing.T) {
@@ -1167,8 +1095,7 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			defer cancel()
 			return ctx.Err(), context.Cause(ctx)
 		},
-		// Cleanups run last added, first called, so this cleanup runs after the one NewMock
-		// registered.
+		// Cleanups run LIFO, so this cleanup runs after NewMock's cleanup.
 		"InCleanupRegisteredBeforeNewMock": func(t *testing.T) (err, cause error) {
 			t.Run("Inner", func(t *testing.T) {
 				var mClock *quartz.Mock

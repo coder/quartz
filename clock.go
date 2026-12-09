@@ -41,10 +41,10 @@ type Clock interface {
 	// parent is, including when a parent from the context package reaches its deadline in wall
 	// time. The returned cancel function is idempotent and must be called.
 	//
-	// With a Mock, ctx.Deadline() returns d in mock time, or parent's deadline if that is earlier.
-	// Code that compares it with time.Now sees it as already past, so do not pass the context to
-	// such code. The Mock logs one warning, at the first read of any of its deadlines from a
-	// package other than the one that called NewMock, where foo_test counts as foo.
+	// With a Mock, ctx.Deadline() returns d in mock time, or parent's deadline if earlier. Keep
+	// mock contexts out of code that compares deadlines with time.Now (such as net.Dialer or
+	// http.Client), and pass other packages a context from the context package. The Mock logs one
+	// warning to test output at the first Deadline read from another package (foo_test is foo).
 	//
 	// With a Mock, by the time cancel returns, or Advance(...).MustWait() returns after the clock
 	// reaches d, the context is done, and so are the contexts derived from it, except those from

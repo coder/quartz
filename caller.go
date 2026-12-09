@@ -5,12 +5,10 @@ import (
 	"strings"
 )
 
-// callerFunc returns the name of the function skip frames above the caller of the function that
-// calls callerFunc, as runtime.Frame.Function reports it, or the empty string if there is none.
-// Inlined calls count as frames. Wrappers, such as those of promoted methods, do not.
+// callerFunc returns the function name skip frames above its caller's caller, or "". Inlined calls
+// count as frames; generated wrappers for embedded types do not.
 func callerFunc(skip int) string {
 	var pc [1]uintptr
-	// Skip runtime.Callers, callerFunc, and the function that calls callerFunc.
 	if runtime.Callers(skip+3, pc[:]) == 0 {
 		return ""
 	}
@@ -18,12 +16,10 @@ func callerFunc(skip int) string {
 	return f.Function
 }
 
-// callerInPackage returns the first frame whose function is in package pkg, as funcPackage reports
-// it, starting skip frames above the caller of the function that calls callerInPackage, and whether
-// there is one. Inlined calls count as frames.
+// callerInPackage returns the first frame in pkg (per funcPackage), starting skip frames above its
+// caller's caller.
 func callerInPackage(skip int, pkg string) (runtime.Frame, bool) {
 	var pcs [64]uintptr
-	// Skip runtime.Callers, callerInPackage, and the function that calls callerInPackage.
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(skip+3, pcs[:])])
 	for more := true; more; {
 		var f runtime.Frame
@@ -35,10 +31,9 @@ func callerInPackage(skip int, pkg string) (runtime.Frame, bool) {
 	return runtime.Frame{}, false
 }
 
-// funcPackage returns the import path of the package that defines fn, a name from callerFunc, or
-// the empty string if fn has none. An external test package foo_test counts as package foo. The
-// linker escapes dots in the last path element, so the first dot after the last slash ends the
-// path.
+// funcPackage returns the package import path of a runtime.Frame.Function name, normalizing
+// foo_test to foo. The linker escapes dots in the final path element, so the first dot after the
+// last slash ends the package path.
 func funcPackage(fn string) string {
 	slash := strings.LastIndexByte(fn, '/')
 	dot := strings.IndexByte(fn[slash+1:], '.')
@@ -48,8 +43,7 @@ func funcPackage(fn string) string {
 	return strings.TrimSuffix(fn[:slash+1+dot], "_test")
 }
 
-// quartzPkgPrefix begins the name of each function in package quartz, as callerFunc reports it, and
-// of none in quartz_test.
+// quartzPkgPrefix matches functions in package quartz (and not quartz_test).
 var quartzPkgPrefix = func() string {
 	var pc [1]uintptr
 	runtime.Callers(1, pc[:])

@@ -366,12 +366,19 @@ removes the pending mock event. Cause variants preserve the cause for `context.C
 
 #### Keep mock contexts inside the code under test
 
-With a `*Mock`, `ctx.Deadline()` returns the deadline in mock time, or the parent's deadline if that
-is earlier. Code that compares it with `time.Now()` sees it as already past: `net.Dialer` fails with
-`i/o timeout`, and `context.WithTimeout` ignores its own timeout. Do not pass mock contexts to such
-code; pass it a context from the `context` package. The `*Mock` logs one warning, at the first read
-of any of its deadlines from a package other than the one that called `NewMock`, where `foo_test`
-counts as `foo`.
+With a `*Mock`, `ctx.Deadline()` returns mock time, or the parent's deadline if earlier, just as
+`context.WithDeadline` does. Code that compares deadlines against `time.Now()` treats mock time as
+wall time: `net.Dialer` fails at once with `i/o timeout`, while `http.Client.Timeout` and a nested
+`context.WithTimeout` follow the mock deadline instead of their own timeout. Keep mock contexts
+inside the code under test and pass other packages a context from the `context` package. The `*Mock`
+logs one warning (in test output, like other `t.Logf` output) at the first `Deadline` read from a
+package other than the one that called `NewMock`, where `foo` and `foo_test` count as one.
+
+Pass a plain context from the `context` package (such as one with a test-wide timeout) to Quartz's
+own waits (`AdvanceWaiter.Wait`/`MustWait`, `Trap.Wait`/`MustWait`, `Call.Release`/`MustRelease`).
+A mock context expires only when the `*Mock` advances or when a wall-clock parent expires, so by
+itself it will not bound a blocked wait in wall time, and an `Advance` that expires the mock context
+fails that same wait.
 
 ## Recommended Patterns
 
