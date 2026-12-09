@@ -738,8 +738,8 @@ func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]func(t *testing.T, mClock *quartz.Mock){
-		// Stdlib cancels a child of a layer over a cancelCtx without calling the layer's Err, so code
-		// may cancel while it holds a lock that Err takes.
+		// Stdlib cancels a child of a layer over a cancelCtx without calling the layer's Err, so
+		// code may cancel while it holds a lock that Err takes.
 		"CancelHoldingLayerLock": func(t *testing.T, mClock *quartz.Mock) {
 			var mu sync.Mutex
 			parent, cancelParent := mClock.WithTimeout(context.Background(), time.Hour)
