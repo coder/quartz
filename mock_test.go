@@ -686,7 +686,9 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	defer testCancel()
 
 	mClock := quartz.NewMock(t)
-	root, cancelRoot := mClock.WithTimeout(context.Background(), time.Hour)
+	base, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	root, cancelRoot := mClock.WithTimeout(base, time.Hour)
 	parent := newStallingParent(t, context.WithoutCancel(root))
 	defer parent.release()
 	_, cancelDetached := mClock.WithTimeout(parent, time.Hour)
