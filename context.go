@@ -67,12 +67,16 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	} else if pastDeadline {
 		dc.cancel(context.DeadlineExceeded, dc.cause)
 	}
+	done := parent.Done()
+	if done == nil {
+		return // parent is never canceled
+	}
 	var stop func() bool
 	// Attach directly to the nearest mock ancestor for synchronous cancellation. If Done differs
 	// (e.g. an intervening context.WithCancel), also watch parent.
 	p, ok := parent.Value(mockCtxKey{}).(*mockCtx)
 	switch {
-	case ok && parent.Done() == p.cancelCtx.Done():
+	case ok && done == p.cancelCtx.Done():
 		dc.direct = true
 		stop = p.deadlineCtx.registerChild(dc)
 	case ok:
