@@ -29,7 +29,6 @@ type mockDeadlineCtx struct {
 
 	deadline         time.Time // set by Mock.addDeadlineCtx
 	reportedDeadline time.Time // min(deadline, parent's deadline), set by start
-	direct           bool      // parent shares the nearest mock ancestor's Done, set by start
 	cause            error     // recorded on deadline expiry
 	afterFunc        func()    // cancels mockCtx.cancelCtx, set by AfterFunc before start
 
@@ -78,7 +77,6 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	p, ok := parent.Value(mockCtxKey{}).(*mockCtx)
 	switch {
 	case ok && done == p.cancelCtx.Done():
-		dc.direct = true
 		stop, registered = p.deadlineCtx.registerChild(dc)
 	case ok:
 		var stopChild func() bool
@@ -260,11 +258,6 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 		// Cancel cancelCtx before children, which may read dc through mockCtx.
 		dc.afterFunc()
 		for _, child := range children {
-			if child.direct {
-				// Match stdlib: cancel without calling Err or Value on layers between dc and child.
-				child.cancelTree(err, cause, stops)
-				continue
-			}
 			// Skip children whose parent is still live; their AfterFunc on parent cancels them
 			// later. Layers between dc and child must not block in Err or Value because other
 			// callers wait on cancelOnce.
