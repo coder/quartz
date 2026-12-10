@@ -190,9 +190,6 @@ func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, de
 	dc.start(pastDeadline, testOver)
 	return &mockCtx{cancelCtx: cancelCtx, deadlineCtx: dc}, func() {
 		dc.cancel(context.Canceled, nil)
-		// Wait for an in-flight cancellation on another goroutine to finish canceling cancelCtx and
-		// mock descendants (but not parent stop calls).
-		<-dc.finished
 		cancelCtxCancel()
 	}
 }
@@ -690,7 +687,7 @@ func (m *mockTickerFunc) exitLocked(err error) {
 
 func (m *mockTickerFunc) waitForCtx() {
 	<-m.ctx.Done()
-	// Read before taking mock.mu: Err() takes mock.mu when ctx is a context from this Mock.
+	// Read before taking mock.mu: a mock context's Err can cancel it, which takes mock.mu.
 	err := m.ctx.Err()
 	m.mock.mu.Lock()
 	defer m.mock.mu.Unlock()

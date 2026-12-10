@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -29,17 +30,15 @@ type mockDeadlineCtx struct {
 	deadline         time.Time // set by Mock.addDeadlineCtx
 	reportedDeadline time.Time // min(deadline, parent's deadline), set by start
 	direct           bool      // parent.Done is that of the mock ancestor, set by start
-	// children is guarded by mock.mu. finished closes once dc and its mock descendants are
-	// canceled, without waiting for parent stop calls.
-	children []*mockDeadlineCtx
-	finished chan struct{}
+	cause            error     // recorded on deadline expiry
+	afterFunc        func()    // cancels mockCtx.cancelCtx, set by AfterFunc
 
-	cause error // recorded on deadline expiry
-
-	// Guarded by mock.mu. err and done are written together.
+	// cancelOnce runs cancelTree's work once; concurrent callers wait for it.
+	cancelOnce sync.Once
+	// Guarded by mock.mu. err is set before done closes and Err reads it after.
 	err        error
 	done       chan struct{}
-	afterFunc  func() // cancels mockCtx.cancelCtx, set by AfterFunc
+	children   []*mockDeadlineCtx
 	stopParent func() bool
 }
 
@@ -50,7 +49,6 @@ func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadl
 		parent:      parent,
 		causeCtx:    causeCtx,
 		causeCancel: causeCancel,
-		finished:    make(chan struct{}),
 		cause:       cause,
 		mock:        m,
 		done:        make(chan struct{}),
@@ -88,9 +86,9 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	}
 	dc.mock.mu.Lock()
 	dc.stopParent = stop
-	done := dc.err != nil
+	canceled := dc.err != nil
 	dc.mock.mu.Unlock()
-	if done {
+	if canceled {
 		stop()
 	}
 }
@@ -187,9 +185,12 @@ func (dc *mockDeadlineCtx) Value(key any) any {
 }
 
 func (dc *mockDeadlineCtx) Err() error {
-	dc.mock.mu.Lock()
-	defer dc.mock.mu.Unlock()
-	return dc.err
+	select {
+	case <-dc.done:
+		return dc.err
+	default:
+		return nil
+	}
 }
 
 func (dc *mockDeadlineCtx) next() time.Time {
@@ -198,8 +199,6 @@ func (dc *mockDeadlineCtx) next() time.Time {
 
 func (dc *mockDeadlineCtx) fire(_ time.Time) {
 	dc.cancel(context.DeadlineExceeded, dc.cause)
-	// Wait for descendants canceled concurrently before Advance().MustWait() returns.
-	<-dc.finished
 }
 
 func (dc *mockDeadlineCtx) checkParent() {
@@ -215,7 +214,7 @@ func (dc *mockDeadlineCtx) checkParent() {
 }
 
 func (dc *mockDeadlineCtx) cancel(err, cause error) {
-	// Read parent before acquiring mock.mu: parent.Err() takes mock.mu if parent is from this Mock.
+	// Read parent before acquiring mock.mu: a mock parent's Err can cancel it, which takes mock.mu.
 	// If parent is already done, its error and cause win.
 	if perr := dc.parent.Err(); perr != nil {
 		err, cause = perr, context.Cause(dc.parent)
@@ -227,75 +226,42 @@ func (dc *mockDeadlineCtx) cancel(err, cause error) {
 	}
 }
 
-// cancelTree cancels dc and its descendants, closing finished once all of them are canceled. Parent
-// stop functions are deferred to stops so slow or blocking user parents cannot delay finished.
+// cancelTree cancels dc, cancelCtx, and dc's mock descendants once; a concurrent call returns when
+// they are canceled. Parent stop functions are appended to stops for the caller to run afterward,
+// so a slow parent cannot delay other callers.
 func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
-	if cause == nil {
-		cause = err
-	}
-	dc.mock.mu.Lock()
-	if dc.err != nil {
+	dc.cancelOnce.Do(func() {
+		if cause == nil {
+			cause = err
+		}
+		dc.mock.mu.Lock()
+		dc.err = err
+		dc.mock.removeEventLocked(dc)
+		dc.causeCancel(cause)
+		close(dc.done)
+		stop := dc.stopParent
+		children := dc.children
+		dc.children = nil
 		dc.mock.mu.Unlock()
-		return
-	}
-	dc.err = err
-	dc.mock.removeEventLocked(dc)
-	dc.causeCancel(cause)
-	close(dc.done)
-	stop := dc.stopParent
-	children := dc.children
-	dc.children = nil
-	dc.mock.mu.Unlock()
 
-	// Run without mock.mu because afterFunc calls dc.Err(). Cancel cancelCtx before the children,
-	// which may read dc through mockCtx.
-	dc.afterFunc()
-	var pending []*mockDeadlineCtx
-	for _, child := range children {
-		if child.direct {
-			// As stdlib cancels a child of a layer over a cancelCtx, cancel child with dc's error
-			// and cause without calling the layers between them.
-			child.cancelTree(err, cause, stops)
-		} else {
-			// Skip children behind context.WithoutCancel (their parent is still live). Note: these
-			// Err and Cause calls invoke Err/Value on any Context layer between dc and child while
-			// waiters block on finished, so such layers must not block in Err or Value.
-			perr := child.parent.Err()
-			if perr == nil {
+		// Cancel cancelCtx before the children, which may read dc through mockCtx.
+		dc.afterFunc()
+		for _, child := range children {
+			if child.direct {
+				// As stdlib cancels a child of a layer over a cancelCtx, cancel child with dc's
+				// error and cause without calling the layers between them.
+				child.cancelTree(err, cause, stops)
 				continue
 			}
-			child.cancelTree(perr, context.Cause(child.parent), stops)
-		}
-		if child.canceling() {
-			// Another goroutine is canceling child; defer waiting so we cannot deadlock.
-			pending = append(pending, child)
-		}
-	}
-	if len(pending) == 0 {
-		close(dc.finished)
-	} else {
-		go func() {
-			for _, child := range pending {
-				<-child.finished
+			// Skip a child whose parent is still live; its AfterFunc on parent cancels it later.
+			// These Err and Cause calls reach any Context layer between dc and child while other
+			// callers wait, so such layers must not block in Err or Value.
+			if perr := child.parent.Err(); perr != nil {
+				child.cancelTree(perr, context.Cause(child.parent), stops)
 			}
-			close(dc.finished)
-		}()
-	}
-	if stop != nil {
-		*stops = append(*stops, stop)
-	}
-}
-
-func (dc *mockDeadlineCtx) canceling() bool {
-	select {
-	case <-dc.finished:
-		return false
-	default:
-	}
-	select {
-	case <-dc.done:
-		return true
-	default:
-		return false
-	}
+		}
+		if stop != nil {
+			*stops = append(*stops, stop)
+		}
+	})
 }
