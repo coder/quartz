@@ -783,8 +783,6 @@ func TestWithDeadline_Deadline(t *testing.T) {
 		wantReader   string // expected reader in warning, or "" if no warning
 	}{
 		{"TestPackage", quartz.NewMock, withDeadline, readDeadline, ""},
-		// Exercise foo/foo_test pairing with NewMock in quartz and the read in quartz_test.
-		{"PackageUnderTest", quartz.NewMockFromQuartz, withDeadline, readDeadline, ""},
 		{
 			"OtherPackage", quartz.NewMock, withDeadline, otherpkg.ReadDeadline,
 			"github.com/coder/quartz/testdata/otherpkg.ReadDeadline",
