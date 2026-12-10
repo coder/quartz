@@ -679,7 +679,8 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 }
 
 // A mock context whose parent has an ancestor's values but not its cancellation registers with the
-// ancestor, but canceling the ancestor neither cancels it nor waits for its stalled cancellation.
+// ancestor. Canceling the ancestor neither cancels such a context nor waits for a stalled
+// cancellation of one.
 func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
