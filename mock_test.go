@@ -598,13 +598,30 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 	}
 }
 
+// When cancel or the expiry's MustWait returns, the contexts derived from the context are done,
+// including those another goroutine is still canceling and those created during the expiry.
 func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	t.Parallel()
 
+	withCancelLayer := func(t *testing.T, ctx context.Context) context.Context {
+		layer, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		return layer
+	}
+	mustWait := func(_ *testing.T, testCtx context.Context, mClock *quartz.Mock,
+		_ context.Context, _ context.CancelFunc,
+	) quartz.AdvanceWaiter {
+		w := mClock.Advance(time.Second)
+		w.MustWait(testCtx)
+		return w
+	}
 	tests := map[string]struct {
 		layer  func(t *testing.T, ctx context.Context) context.Context
 		expire func(t *testing.T, testCtx context.Context, mClock *quartz.Mock,
 			ctx context.Context, cancel context.CancelFunc) quartz.AdvanceWaiter
+		// createDuringExpiry creates mock contexts behind many layers while the expiry runs instead
+		// of chains before it.
+		createDuringExpiry bool
 	}{
 		// Race cancel() against an in-flight expiry canceling many mock descendants.
 		"Cancel": {
@@ -623,20 +640,10 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 			},
 		},
 		// Canceling each stdlib layer starts a goroutine that races the expiry on the chain below.
-		"MustWait": {
-			layer: func(t *testing.T, ctx context.Context) context.Context {
-				layer, cancel := context.WithCancel(ctx)
-				t.Cleanup(cancel)
-				return layer
-			},
-			expire: func(_ *testing.T, testCtx context.Context, mClock *quartz.Mock,
-				_ context.Context, _ context.CancelFunc,
-			) quartz.AdvanceWaiter {
-				w := mClock.Advance(time.Second)
-				w.MustWait(testCtx)
-				return w
-			},
-		},
+		"MustWait": {layer: withCancelLayer, expire: mustWait},
+		// Some contexts are created after ctx is done but before the expiry has canceled their
+		// layer. Chains would keep the expiry running until those were canceled anyway.
+		"CreateDuringExpiry": {layer: withCancelLayer, expire: mustWait, createDuringExpiry: true},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -648,20 +655,57 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 			deadlineCause := errors.New("deadline cause")
 			ctx, cancel := mClock.WithTimeoutCause(context.Background(), time.Second, deadlineCause)
 			defer cancel()
+			var mu sync.Mutex
 			var derived []context.Context
-			for range 20 {
-				parent := tt.layer(t, ctx)
-				for range 20 {
-					nested, nestedCancel := mClock.WithTimeout(parent, time.Hour)
-					t.Cleanup(nestedCancel)
-					parent = nested
-				}
+			derive := func(parent context.Context) {
 				child, childCancel := context.WithCancel(parent)
 				t.Cleanup(childCancel)
+				mu.Lock()
 				derived = append(derived, child)
+				mu.Unlock()
+			}
+			if tt.createDuringExpiry {
+				layers := make([]context.Context, 500)
+				for i := range layers {
+					layers[i] = tt.layer(t, ctx)
+				}
+				stop := make(chan struct{})
+				var wg sync.WaitGroup
+				defer func() {
+					close(stop)
+					wg.Wait()
+				}()
+				for g := range 4 {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for i := g; ; i += 4 {
+							select {
+							case <-stop:
+								return
+							default:
+							}
+							nested, nestedCancel := mClock.WithTimeout(layers[i%len(layers)], time.Hour)
+							t.Cleanup(nestedCancel)
+							derive(nested)
+						}
+					}()
+				}
+			} else {
+				for range 20 {
+					parent := tt.layer(t, ctx)
+					for range 20 {
+						nested, nestedCancel := mClock.WithTimeout(parent, time.Hour)
+						t.Cleanup(nestedCancel)
+						parent = nested
+					}
+					derive(parent)
+				}
 			}
 
 			w := tt.expire(t, testCtx, mClock, ctx, cancel)
+			mu.Lock()
+			checked := len(derived)
 			var live int
 			for _, c := range derived {
 				err, cause := c.Err(), context.Cause(c)
@@ -669,10 +713,11 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 					live++
 				}
 			}
+			mu.Unlock()
 			w.MustWait(testCtx)
 			if live > 0 {
 				t.Fatalf("%d of %d derived contexts lacked DeadlineExceeded or the deadline cause",
-					live, len(derived))
+					live, checked)
 			}
 		})
 	}
