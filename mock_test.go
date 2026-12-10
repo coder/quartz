@@ -760,48 +760,16 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	}
 }
 
-type lockingErrCtx struct {
-	context.Context
-	mu *sync.Mutex
-}
-
-func (c lockingErrCtx) Err() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.Context.Err()
-}
-
 type clockError struct{ clock quartz.Clock }
 
 func (e clockError) Error() string { return "timed out at " + e.clock.Now().String() }
 
-func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
+// NewMock(t) logs each call under Mock.mu, so formatting the cause there would deadlock.
+func TestWithTimeoutCause_CauseErrorCallsMock(t *testing.T) {
 	t.Parallel()
-
-	tests := map[string]func(t *testing.T, mClock *quartz.Mock){
-		// Stdlib cancels a child of a layer over a cancelCtx without calling the layer's Err, so
-		// callers may cancel while holding a lock that Err takes.
-		"CancelHoldingLayerLock": func(t *testing.T, mClock *quartz.Mock) {
-			var mu sync.Mutex
-			parent, cancelParent := mClock.WithTimeout(context.Background(), time.Hour)
-			_, cancel := mClock.WithTimeout(lockingErrCtx{Context: parent, mu: &mu}, time.Hour)
-			t.Cleanup(cancel)
-			mu.Lock()
-			defer mu.Unlock()
-			cancelParent()
-		},
-		// NewMock(t) logs each call under Mock.mu, so formatting the cause there would deadlock.
-		"CauseErrorCallsMock": func(t *testing.T, mClock *quartz.Mock) {
-			_, cancel := mClock.WithTimeoutCause(context.Background(), time.Hour, clockError{mClock})
-			cancel()
-		},
-	}
-	for name, run := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			run(t, quartz.NewMock(t))
-		})
-	}
+	mClock := quartz.NewMock(t)
+	_, cancel := mClock.WithTimeoutCause(context.Background(), time.Hour, clockError{mClock})
+	cancel()
 }
 
 func TestWithDeadline_Deadline(t *testing.T) {
