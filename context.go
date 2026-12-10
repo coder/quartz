@@ -72,21 +72,30 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 		return // parent is never canceled
 	}
 	var stop func() bool
+	registered := true
 	// Attach directly to the nearest mock ancestor for synchronous cancellation. If Done differs
 	// (e.g. an intervening context.WithCancel), also watch parent.
 	p, ok := parent.Value(mockCtxKey{}).(*mockCtx)
 	switch {
 	case ok && done == p.cancelCtx.Done():
 		dc.direct = true
-		stop = p.deadlineCtx.registerChild(dc)
+		stop, registered = p.deadlineCtx.registerChild(dc)
 	case ok:
-		stopChild, stopAfterFunc := p.deadlineCtx.registerChild(dc), context.AfterFunc(parent, dc.checkParent)
+		var stopChild func() bool
+		stopChild, registered = p.deadlineCtx.registerChild(dc)
+		stopAfterFunc := context.AfterFunc(parent, dc.checkParent)
 		stop = func() bool {
 			stopped := stopChild()
 			return stopAfterFunc() || stopped
 		}
 	default:
 		stop = context.AfterFunc(parent, dc.checkParent)
+	}
+	if !registered {
+		// p's cancelTree has started. Wait for it to cancel the layers between p and dc, then
+		// cancel dc from its parent.
+		p.deadlineCtx.cancelOnce.Do(func() {})
+		dc.checkParent()
 	}
 	dc.mock.mu.Lock()
 	dc.stopParent = stop
@@ -104,14 +113,13 @@ func (dc *mockDeadlineCtx) AfterFunc(f func()) (stop func() bool) {
 	return func() bool { return false }
 }
 
-// registerChild tracks a mock descendant so dc cancels it synchronously.
-func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func() bool) {
+// registerChild tracks a mock descendant so dc cancels it synchronously. It reports false, and does
+// not track child, if dc is already canceled.
+func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func() bool, ok bool) {
 	dc.mock.mu.Lock()
 	defer dc.mock.mu.Unlock()
 	if dc.err != nil {
-		// checkParent takes mock.mu, which we hold.
-		go child.checkParent()
-		return func() bool { return false }
+		return func() bool { return false }, false
 	}
 	dc.children = append(dc.children, child)
 	return func() bool {
@@ -123,7 +131,7 @@ func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func() bo
 		}
 		dc.children = slices.Delete(dc.children, i, i+1)
 		return true
-	}
+	}, true
 }
 
 func (dc *mockDeadlineCtx) Deadline() (time.Time, bool) {
