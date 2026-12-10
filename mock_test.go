@@ -678,24 +678,8 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	}
 }
 
-// blockingErrCtx blocks one Err call (after arm receives) until release is closed.
-type blockingErrCtx struct {
-	context.Context
-	arm     chan struct{}
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (p *blockingErrCtx) Err() error {
-	select {
-	case <-p.arm:
-		close(p.entered)
-		<-p.release
-	default:
-	}
-	return p.Context.Err()
-}
-
+// A mock context whose parent has an ancestor's values but not its cancellation registers with the
+// ancestor, but canceling the ancestor neither cancels it nor waits for its stalled cancellation.
 func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -703,36 +687,27 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 
 	mClock := quartz.NewMock(t)
 	root, cancelRoot := mClock.WithTimeout(context.Background(), time.Hour)
-	detached, cancelDetached := mClock.WithTimeout(context.WithoutCancel(root), time.Hour)
-	// The layer's Done is not detached's, so canceling detached reads the layer's Err.
-	layer := &blockingErrCtx{
-		Context: context.WithoutCancel(detached),
-		arm:     make(chan struct{}, 1),
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	_, cancelLast := mClock.WithTimeout(layer, time.Hour)
-	defer cancelLast()
-	kept, cancelKept := mClock.WithTimeout(context.WithoutCancel(root), time.Hour)
-	defer cancelKept()
+	parent := newStallingParent(t, context.WithoutCancel(root))
+	defer parent.release()
+	_, cancelDetached := mClock.WithTimeout(parent, time.Hour)
+	kept, cancelKept := mClock.WithTimeout(parent, time.Hour)
+	t.Cleanup(cancelKept)
 
-	// Pause cancelDetached mid-flight so cancelRoot would block if it waited on detached subtrees.
-	layer.arm <- struct{}{}
 	detachedDone := make(chan struct{})
 	go func() {
 		cancelDetached()
 		close(detachedDone)
 	}()
 	select {
-	case <-layer.entered:
+	case <-parent.stopping:
 	case <-testCtx.Done():
-		t.Fatal("timed out waiting for the detached cancellation to read the layer")
+		t.Fatal("timed out waiting for the detached cancellation to stop its parent registration")
 	}
 	cancelRoot()
-	close(layer.release)
+	parent.release()
 	<-detachedDone
 	if err := kept.Err(); err != nil {
-		t.Fatalf("expected the other context behind WithoutCancel to stay live, got %v", err)
+		t.Fatalf("expected the other detached context to stay live, got %v", err)
 	}
 }
 
