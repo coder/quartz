@@ -183,8 +183,18 @@ func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause e
 // newMockCtx creates a mock context. deadlineLocked runs under m.mu after traps release call.
 func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
 	dc := newMockDeadlineCtx(m, parent, cause)
+	// Create cancelCtx before dc is scheduled or registered for cleanup, so dc.AfterFunc is called
+	// once while dc is live.
+	cancelCtx, cancelCtxCancel := context.WithCancel(dc)
 	pastDeadline, testOver := m.addDeadlineCtx(dc, call, deadlineLocked)
-	return dc.start(pastDeadline, testOver)
+	dc.start(pastDeadline, testOver)
+	return &mockCtx{cancelCtx: cancelCtx, deadlineCtx: dc}, func() {
+		dc.cancel(context.Canceled, nil)
+		// Wait for an in-flight cancellation on another goroutine to finish canceling cancelCtx and
+		// mock descendants (but not parent stop calls).
+		<-dc.finished
+		cancelCtxCancel()
+	}
 }
 
 func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked func() time.Time) (pastDeadline, testOver bool) {

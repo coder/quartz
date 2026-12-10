@@ -39,7 +39,7 @@ type mockDeadlineCtx struct {
 	// Guarded by mock.mu. err and done are written together.
 	err        error
 	done       chan struct{}
-	afterFuncs []*afterFunc
+	afterFunc  func() // cancels mockCtx.cancelCtx, set by AfterFunc
 	stopParent func() bool
 }
 
@@ -57,7 +57,7 @@ func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadl
 	}
 }
 
-func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) (context.Context, context.CancelFunc) {
+func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	parent := dc.parent
 	dc.reportedDeadline = dc.deadline
 	if pd, ok := parent.Deadline(); ok && pd.Before(dc.reportedDeadline) {
@@ -93,43 +93,13 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) (context.Context, 
 	if done {
 		stop()
 	}
-	cancelCtx, cancelCtxCancel := context.WithCancel(dc)
-	return &mockCtx{cancelCtx: cancelCtx, deadlineCtx: dc}, func() {
-		dc.cancel(context.Canceled, nil)
-		// Wait for an in-flight cancellation on another goroutine to finish canceling cancelCtx and
-		// mock descendants (but not parent stop calls).
-		<-dc.finished
-		<-cancelCtx.Done()
-		cancelCtxCancel()
-	}
 }
 
-// afterFunc gives each registration pointer identity for stop to remove it.
-type afterFunc struct{ f func() }
-
-// AfterFunc implements context.afterFuncer so mockCtx's cancelCtx cancels synchronously when dc
-// does, without a watcher goroutine.
+// AfterFunc lets context.WithCancel in Mock.newMockCtx attach mockCtx's cancelCtx to dc without a
+// goroutine. The cancel function from newMockCtx cancels dc first, so stdlib never calls stop.
 func (dc *mockDeadlineCtx) AfterFunc(f func()) (stop func() bool) {
-	dc.mock.mu.Lock()
-	defer dc.mock.mu.Unlock()
-	if dc.err != nil {
-		// Run off-goroutine: the caller may hold locks that f acquires.
-		go f()
-		return func() bool { return false }
-	}
-	a := &afterFunc{f: f}
-	dc.afterFuncs = append(dc.afterFuncs, a)
-	return func() bool {
-		dc.mock.mu.Lock()
-		defer dc.mock.mu.Unlock()
-		for i, x := range dc.afterFuncs {
-			if x == a {
-				dc.afterFuncs = slices.Delete(dc.afterFuncs, i, i+1)
-				return true
-			}
-		}
-		return false
-	}
+	dc.afterFunc = f
+	return func() bool { return false }
 }
 
 // registerChild tracks a mock descendant so dc cancels it synchronously.
@@ -273,17 +243,13 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 	dc.causeCancel(cause)
 	close(dc.done)
 	stop := dc.stopParent
-	afterFuncs := dc.afterFuncs
-	dc.afterFuncs = nil
 	children := dc.children
 	dc.children = nil
 	dc.mock.mu.Unlock()
 
-	// Run without mock.mu because callbacks call dc.Err(). Run afterFuncs (which cancel cancelCtx)
-	// before children, since children may read dc via mockCtx.
-	for _, a := range afterFuncs {
-		a.f()
-	}
+	// Run without mock.mu because afterFunc calls dc.Err(). Cancel cancelCtx before the children,
+	// which may read dc through mockCtx.
+	dc.afterFunc()
 	var pending []*mockDeadlineCtx
 	for _, child := range children {
 		if child.direct {
