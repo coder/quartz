@@ -456,22 +456,45 @@ func descendants(
 	}
 }
 
-// stallingParent blocks in its AfterFunc stop function until release is closed, letting a test
-// pause a cancellation mid-flight. Its Done channel never closes so callbacks never fire.
+// stallingParent is a context.WithCancel of base that reports base's values, so stdlib does not
+// find its cancelCtx and registers derived contexts through its AfterFunc. The stop functions that
+// AfterFunc returns block until release is called, pausing the cancellation that calls them. The
+// registered functions also wait for release, so a stop called before it always unregisters.
 type stallingParent struct {
 	context.Context
-	stopping chan struct{}
-	release  chan struct{}
+	base     context.Context
+	stopping chan struct{} // receives when a stop function starts to block
+	released chan struct{}
+	release  func()
 }
 
-// Non-nil Done forces derived contexts to register via AfterFunc.
-func (*stallingParent) Done() <-chan struct{} { return make(chan struct{}) }
+func newStallingParent(t *testing.T, base context.Context) *stallingParent {
+	ctx, cancel := context.WithCancel(base)
+	t.Cleanup(cancel)
+	released := make(chan struct{})
+	return &stallingParent{
+		Context:  ctx,
+		base:     base,
+		stopping: make(chan struct{}, 1),
+		released: released,
+		release:  sync.OnceFunc(func() { close(released) }),
+	}
+}
 
-func (p *stallingParent) AfterFunc(func()) func() bool {
+func (p *stallingParent) Value(key any) any { return p.base.Value(key) }
+
+func (p *stallingParent) AfterFunc(f func()) func() bool {
+	stop := context.AfterFunc(p.Context, func() {
+		<-p.released
+		f()
+	})
 	return func() bool {
-		close(p.stopping)
-		<-p.release
-		return true
+		select {
+		case p.stopping <- struct{}{}:
+		default:
+		}
+		<-p.released
+		return stop()
 	}
 }
 
@@ -531,26 +554,22 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 			mClock := quartz.NewMock(t)
 			root, cancelRoot := context.WithCancelCause(context.Background())
 			defer cancelRoot(nil)
-			parent := &stallingParent{
-				stopping: make(chan struct{}),
-				release:  make(chan struct{}),
-			}
-			release := sync.OnceFunc(func() { close(parent.release) })
-			// Ensure test cleanup cannot block if the test fails early.
-			defer release()
+			var parent *stallingParent
 			var ctx, derivedParent context.Context
 			var cancel context.CancelFunc
 			if tt.stallDescendant {
 				ctx, cancel = mClock.WithTimeoutCause(root, time.Second, deadlineCause)
-				parent.Context = ctx
+				parent = newStallingParent(t, ctx)
 				nested, nestedCancel := mClock.WithTimeout(parent, time.Hour)
 				t.Cleanup(nestedCancel)
 				derivedParent = nested
 			} else {
-				parent.Context = root
+				parent = newStallingParent(t, root)
 				ctx, cancel = mClock.WithTimeoutCause(parent, time.Second, deadlineCause)
 				derivedParent = ctx
 			}
+			// Ensure test cleanup cannot block if the test fails early.
+			defer parent.release()
 			child, childCancel := context.WithCancel(derivedParent)
 			defer childCancel()
 
@@ -564,7 +583,7 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 			// Snapshot while the other goroutine is still blocked in parent's stop.
 			ctxErr, ctxCause := ctx.Err(), context.Cause(ctx)
 			childErr, childCause := child.Err(), context.Cause(child)
-			release()
+			parent.release()
 			wait()
 
 			if !errors.Is(ctxErr, tt.wantErr) || !errors.Is(ctxCause, tt.wantCause) {
