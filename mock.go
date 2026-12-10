@@ -183,8 +183,8 @@ func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause e
 // newMockCtx creates a mock context. deadlineLocked runs under m.mu after traps release call.
 func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
 	dc := newMockDeadlineCtx(m, parent, cause)
-	// Create cancelCtx before dc is scheduled or registered for cleanup, so dc.AfterFunc is called
-	// once while dc is live.
+	// Create cancelCtx before scheduling dc or registering cleanup so dc.AfterFunc runs once on a
+	// live dc.
 	cancelCtx, cancelCtxCancel := context.WithCancel(dc)
 	pastDeadline, testOver := m.addDeadlineCtx(dc, call, deadlineLocked)
 	dc.start(pastDeadline, testOver)
@@ -687,7 +687,7 @@ func (m *mockTickerFunc) exitLocked(err error) {
 
 func (m *mockTickerFunc) waitForCtx() {
 	<-m.ctx.Done()
-	// Read before taking mock.mu: a mock context's Err can cancel it, which takes mock.mu.
+	// Read before taking mock.mu: a mock context's Err may cancel it, which takes mock.mu.
 	err := m.ctx.Err()
 	m.mock.mu.Lock()
 	defer m.mock.mu.Unlock()
@@ -878,8 +878,8 @@ func withDuration(d time.Duration) callArg {
 	}
 }
 
-// withCause formats err when the call is made, before it takes Mock.mu: the Logger formats the call
-// with Mock.mu held, and err's Error method may call the Mock.
+// withCause formats err before Mock.mu is acquired, since Logger formats the call under Mock.mu
+// and err.Error may call the Mock.
 func withCause(err error) callArg {
 	return func(c *apiCall) {
 		c.Cause = err

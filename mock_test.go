@@ -456,14 +456,14 @@ func descendants(
 	}
 }
 
-// stallingParent is a context.WithCancel of base that reports base's values, so stdlib does not
-// find its cancelCtx and registers derived contexts through its AfterFunc. The stop functions that
-// AfterFunc returns block until release is called, pausing the cancellation that calls them. The
-// registered functions also wait for release, so a stop called before it always unregisters.
+// stallingParent wraps a context.WithCancel of base whose Value delegates to base, hiding the
+// inner cancelCtx so derived contexts register via AfterFunc. Its stop functions block until
+// release is called, pausing a cancellation mid-flight; registered callbacks also wait for release
+// so stop always unregisters before the callback runs.
 type stallingParent struct {
 	context.Context
 	base     context.Context
-	stopping chan struct{} // receives when a stop function starts to block
+	stopping chan struct{} // signaled when a stop function blocks
 	released chan struct{}
 	release  func()
 }
@@ -598,8 +598,8 @@ func TestWithTimeout_CancelWhileCanceling(t *testing.T) {
 	}
 }
 
-// When cancel or the expiry's MustWait returns, the contexts derived from the context are done,
-// including those another goroutine is still canceling and those created during the expiry.
+// Derived contexts must be done when cancel or an expiry's MustWait returns, including those
+// another goroutine is still canceling and those created while the expiry runs.
 func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	t.Parallel()
 
@@ -619,8 +619,8 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 		layer  func(t *testing.T, ctx context.Context) context.Context
 		expire func(t *testing.T, testCtx context.Context, mClock *quartz.Mock,
 			ctx context.Context, cancel context.CancelFunc) quartz.AdvanceWaiter
-		// createDuringExpiry creates mock contexts behind many layers while the expiry runs instead
-		// of chains before it.
+		// createDuringExpiry spawns mock contexts behind many layers during expiry instead of
+		// building chains before it.
 		createDuringExpiry bool
 	}{
 		// Race cancel() against an in-flight expiry canceling many mock descendants.
@@ -641,8 +641,8 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 		},
 		// Canceling each stdlib layer starts a goroutine that races the expiry on the chain below.
 		"MustWait": {layer: withCancelLayer, expire: mustWait},
-		// Some contexts are created after ctx is done but before the expiry has canceled their
-		// layer. Chains would keep the expiry running until those were canceled anyway.
+		// Exercise the window after ctx is done but before the expiry cancels a layer; chains
+		// would keep the expiry running past that window.
 		"CreateDuringExpiry": {layer: withCancelLayer, expire: mustWait, createDuringExpiry: true},
 	}
 	for name, tt := range tests {
@@ -723,15 +723,16 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 	}
 }
 
-// A mock context whose parent has an ancestor's values but not its cancellation registers with the
-// ancestor. Canceling the ancestor neither cancels such a context nor waits for a stalled
-// cancellation of one.
+// A mock context behind a cancelable layer over context.WithoutCancel(root) still registers with
+// root through forwarded values. Canceling root must neither cancel such detached contexts nor
+// wait for a stalled cancellation of one.
 func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer testCancel()
 
 	mClock := quartz.NewMock(t)
+	// Give root a cancelable parent so canceling root runs a parent stop function.
 	base, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 	root, cancelRoot := mClock.WithTimeout(base, time.Hour)
@@ -759,7 +760,6 @@ func TestWithTimeout_CancelDoesNotWaitForDetachedContexts(t *testing.T) {
 	}
 }
 
-// lockingErrCtx is a layer whose Err takes mu.
 type lockingErrCtx struct {
 	context.Context
 	mu *sync.Mutex
@@ -771,7 +771,6 @@ func (c lockingErrCtx) Err() error {
 	return c.Context.Err()
 }
 
-// clockError reads the clock in Error.
 type clockError struct{ clock quartz.Clock }
 
 func (e clockError) Error() string { return "timed out at " + e.clock.Now().String() }
@@ -781,7 +780,7 @@ func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
 
 	tests := map[string]func(t *testing.T, mClock *quartz.Mock){
 		// Stdlib cancels a child of a layer over a cancelCtx without calling the layer's Err, so
-		// code may cancel while it holds a lock that Err takes.
+		// callers may cancel while holding a lock that Err takes.
 		"CancelHoldingLayerLock": func(t *testing.T, mClock *quartz.Mock) {
 			var mu sync.Mutex
 			parent, cancelParent := mClock.WithTimeout(context.Background(), time.Hour)
@@ -791,7 +790,7 @@ func TestWithTimeout_UserCodeDoesNotDeadlock(t *testing.T) {
 			defer mu.Unlock()
 			cancelParent()
 		},
-		// NewMock(t) logs each call through t, which formats the cause.
+		// NewMock(t) logs each call under Mock.mu, so formatting the cause there would deadlock.
 		"CauseErrorCallsMock": func(t *testing.T, mClock *quartz.Mock) {
 			_, cancel := mClock.WithTimeoutCause(context.Background(), time.Hour, clockError{mClock})
 			cancel()

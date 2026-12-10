@@ -29,13 +29,13 @@ type mockDeadlineCtx struct {
 
 	deadline         time.Time // set by Mock.addDeadlineCtx
 	reportedDeadline time.Time // min(deadline, parent's deadline), set by start
-	direct           bool      // parent.Done is that of the mock ancestor, set by start
+	direct           bool      // parent shares the nearest mock ancestor's Done, set by start
 	cause            error     // recorded on deadline expiry
-	afterFunc        func()    // cancels mockCtx.cancelCtx, set by AfterFunc
+	afterFunc        func()    // cancels mockCtx.cancelCtx, set by AfterFunc before start
 
 	// cancelOnce runs cancelTree's work once; concurrent callers wait for it.
 	cancelOnce sync.Once
-	// Guarded by mock.mu. err is set before done closes and Err reads it after.
+	// Guarded by mock.mu. err is set before done closes and read without mock.mu after.
 	err        error
 	done       chan struct{}
 	children   []*mockDeadlineCtx
@@ -92,8 +92,8 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 		stop = context.AfterFunc(parent, dc.checkParent)
 	}
 	if !registered {
-		// p's cancelTree has started. Wait for it to cancel the layers between p and dc, then
-		// cancel dc from its parent.
+		// p's cancellation has started; wait for it to cancel any layers between p and dc, then
+		// propagate cancellation from parent.
 		p.deadlineCtx.cancelOnce.Do(func() {})
 		dc.checkParent()
 	}
@@ -107,14 +107,15 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 }
 
 // AfterFunc lets context.WithCancel in Mock.newMockCtx attach mockCtx's cancelCtx to dc without a
-// goroutine. The cancel function from newMockCtx cancels dc first, so stdlib never calls stop.
+// goroutine. newMockCtx calls WithCancel before dc is scheduled or canceled, so AfterFunc runs
+// once on a live dc and its stop function is never needed.
 func (dc *mockDeadlineCtx) AfterFunc(f func()) (stop func() bool) {
 	dc.afterFunc = f
 	return func() bool { return false }
 }
 
-// registerChild tracks a mock descendant so dc cancels it synchronously. It reports false, and does
-// not track child, if dc is already canceled.
+// registerChild tracks a mock descendant so dc cancels it synchronously. It returns ok == false if
+// dc is already canceled.
 func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func() bool, ok bool) {
 	dc.mock.mu.Lock()
 	defer dc.mock.mu.Unlock()
@@ -226,8 +227,8 @@ func (dc *mockDeadlineCtx) checkParent() {
 }
 
 func (dc *mockDeadlineCtx) cancel(err, cause error) {
-	// Read parent before acquiring mock.mu: a mock parent's Err can cancel it, which takes mock.mu.
-	// If parent is already done, its error and cause win.
+	// Read parent before cancelTree acquires mock.mu: a mock parent's Err may cancel it, which
+	// takes mock.mu. If parent is already done, its error and cause win.
 	if perr := dc.parent.Err(); perr != nil {
 		err, cause = perr, context.Cause(dc.parent)
 	}
@@ -238,8 +239,8 @@ func (dc *mockDeadlineCtx) cancel(err, cause error) {
 	}
 }
 
-// cancelTree cancels dc, cancelCtx, and dc's mock descendants once; a concurrent call returns when
-// they are canceled. Parent stop functions are appended to stops for the caller to run afterward,
+// cancelTree cancels dc, cancelCtx, and dc's mock descendants once; concurrent callers wait for
+// that work to finish. Parent stop functions are appended to stops for the caller to run afterward
 // so a slow parent cannot delay other callers.
 func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 	dc.cancelOnce.Do(func() {
@@ -256,18 +257,17 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
 		dc.children = nil
 		dc.mock.mu.Unlock()
 
-		// Cancel cancelCtx before the children, which may read dc through mockCtx.
+		// Cancel cancelCtx before children, which may read dc through mockCtx.
 		dc.afterFunc()
 		for _, child := range children {
 			if child.direct {
-				// As stdlib cancels a child of a layer over a cancelCtx, cancel child with dc's
-				// error and cause without calling the layers between them.
+				// Match stdlib: cancel without calling Err or Value on layers between dc and child.
 				child.cancelTree(err, cause, stops)
 				continue
 			}
-			// Skip a child whose parent is still live; its AfterFunc on parent cancels it later.
-			// These Err and Cause calls reach any Context layer between dc and child while other
-			// callers wait, so such layers must not block in Err or Value.
+			// Skip children whose parent is still live; their AfterFunc on parent cancels them
+			// later. Layers between dc and child must not block in Err or Value because other
+			// callers wait on cancelOnce.
 			if perr := child.parent.Err(); perr != nil {
 				child.cancelTree(perr, context.Cause(child.parent), stops)
 			}
