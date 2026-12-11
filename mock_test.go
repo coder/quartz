@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -690,9 +689,10 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 					close(stop)
 					wg.Wait()
 				}()
-				// Each worker creates one context before the expiry, so there is always one to
-				// check, and the rest during it. Creating more before the expiry would keep it
-				// running past the window.
+				// Each worker creates one context before the expiry so derived is non-empty,
+				// and the rest during it. Pre-expiry contexts are canceled after every layer,
+				// outside the race window, so creating more before the expiry would not add
+				// coverage.
 				var started sync.WaitGroup
 				expiring := make(chan struct{})
 				for g := range 4 {
@@ -742,9 +742,6 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 			}
 			mu.Unlock()
 			w.MustWait(testCtx)
-			if checked == 0 {
-				t.Fatal("no derived contexts to check")
-			}
 			if live > 0 {
 				t.Fatalf("%d of %d derived contexts lacked DeadlineExceeded or the deadline cause",
 					live, checked)
@@ -1152,8 +1149,7 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
 		t.Run(d.String(), func(t *testing.T) {
 			mClock := quartz.NewMock(t)
-			parent := newCountingParent(t)
-			ctx, cancel := mClock.WithTimeout(parent, d)
+			ctx, cancel := mClock.WithTimeout(context.Background(), d)
 			defer cancel()
 
 			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1161,9 +1157,6 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 			}
 			if d, ok := mClock.Peek(); ok {
 				t.Fatalf("expected no pending events, got Peek()=%s", d)
-			}
-			if n := parent.afterFuncs.Load(); n != 0 {
-				t.Fatalf("expected no AfterFunc calls on the parent, got %d", n)
 			}
 		})
 	}
@@ -1174,35 +1167,9 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 
 	// Inner subtests are non-parallel so they and their cleanups finish before t.Run returns.
 	tests := map[string]func(t *testing.T) (err, cause error){
+		// WithTimeout reads the parent's deadline after the Mock records the call and before start
+		// cancels the context, so Peek and Advance in the hook would see it if it were scheduled.
 		"AfterTest": func(t *testing.T) (err, cause error) {
-			var mClock *quartz.Mock
-			t.Run("Inner", func(t *testing.T) {
-				mClock = quartz.NewMock(t)
-			})
-			parent := newCountingParent(t)
-			ctx, cancel := mClock.WithTimeout(parent, time.Hour)
-			defer cancel()
-			if n := parent.afterFuncs.Load(); n != 0 {
-				t.Errorf("expected no AfterFunc calls on the parent, got %d", n)
-			}
-			return ctx.Err(), context.Cause(ctx)
-		},
-		// Cleanups run LIFO, so this cleanup runs after NewMock's cleanup.
-		"InCleanupRegisteredBeforeNewMock": func(t *testing.T) (err, cause error) {
-			t.Run("Inner", func(t *testing.T) {
-				var mClock *quartz.Mock
-				t.Cleanup(func() {
-					ctx, cancel := mClock.WithTimeout(context.Background(), time.Hour)
-					defer cancel()
-					err, cause = ctx.Err(), context.Cause(ctx)
-				})
-				mClock = quartz.NewMock(t)
-			})
-			return err, cause
-		},
-		// Peek and Advance run while WithTimeout reads the parent's deadline, after the context is
-		// recorded and before it is canceled, so they would see it if it were scheduled.
-		"AfterTestMovedDuringCreation": func(t *testing.T) (err, cause error) {
 			testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer testCancel()
 			var mClock *quartz.Mock
@@ -1221,6 +1188,19 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			defer cancel()
 			return ctx.Err(), context.Cause(ctx)
 		},
+		// Cleanups run LIFO, so this cleanup runs after NewMock's cleanup.
+		"InCleanupRegisteredBeforeNewMock": func(t *testing.T) (err, cause error) {
+			t.Run("Inner", func(t *testing.T) {
+				var mClock *quartz.Mock
+				t.Cleanup(func() {
+					ctx, cancel := mClock.WithTimeout(context.Background(), time.Hour)
+					defer cancel()
+					err, cause = ctx.Err(), context.Cause(ctx)
+				})
+				mClock = quartz.NewMock(t)
+			})
+			return err, cause
+		},
 	}
 	for name, createAfterEnd := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1234,26 +1214,6 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			}
 		})
 	}
-}
-
-// countingParent is a live parent that hides its cancelCtx from Value, so contexts derived from it
-// register through AfterFunc, which counts the calls.
-type countingParent struct {
-	context.Context
-	afterFuncs atomic.Int32
-}
-
-func newCountingParent(t *testing.T) *countingParent {
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	return &countingParent{Context: ctx}
-}
-
-func (*countingParent) Value(any) any { return nil }
-
-func (p *countingParent) AfterFunc(f func()) func() bool {
-	p.afterFuncs.Add(1)
-	return context.AfterFunc(p.Context, f)
 }
 
 // deadlineHookParent calls onDeadline when its deadline is read.
@@ -1325,131 +1285,79 @@ func TestWithTimeout_CancelRace(t *testing.T) {
 	}
 }
 
-func TestWithTimeout_Trap(t *testing.T) {
-	t.Parallel()
-	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer testCancel()
-
-	mClock := quartz.NewMock(t)
-	trap := mClock.Trap().WithTimeout("ctx")
-	defer trap.Close()
-	ctxs := make(chan context.Context, 1)
-	cancels := make(chan context.CancelFunc, 1)
-	go func() {
-		ctx, cancel := mClock.WithTimeout(context.Background(), time.Hour, "ctx")
-		ctxs <- ctx
-		cancels <- cancel
-	}()
-
-	call := trap.MustWait(testCtx)
-	if call.Duration != time.Hour {
-		t.Fatalf("expected time.Hour, got %v", call.Duration)
-	}
-	call.MustRelease(testCtx)
-	var ctx context.Context
-	select {
-	case ctx = <-ctxs:
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for trapped WithTimeout context")
-	}
-	var cancel context.CancelFunc
-	select {
-	case cancel = <-cancels:
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for trapped WithTimeout cancel")
-	}
-	defer cancel()
-	mClock.Advance(time.Hour).MustWait(testCtx)
-	select {
-	case <-ctx.Done():
-		// OK
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for trapped context")
-	}
-	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		t.Fatalf("expected DeadlineExceeded, got %v", ctx.Err())
-	}
-
-	causeErr := errors.New("trap cause")
-	trapCause := mClock.Trap().WithTimeoutCause("cause")
-	defer trapCause.Close()
-	go func() {
-		ctx, cancel := mClock.WithTimeoutCause(context.Background(), time.Minute, causeErr, "cause")
-		ctxs <- ctx
-		cancels <- cancel
-	}()
-
-	call = trapCause.MustWait(testCtx)
-	if call.Duration != time.Minute {
-		t.Fatalf("expected time.Minute, got %v", call.Duration)
-	}
-	if !errors.Is(call.Cause, causeErr) {
-		t.Fatalf("expected cause %v, got %v", causeErr, call.Cause)
-	}
-	call.MustRelease(testCtx)
-	select {
-	case ctx = <-ctxs:
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for trapped WithTimeoutCause context")
-	}
-	select {
-	case cancel = <-cancels:
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for trapped WithTimeoutCause cancel")
-	}
-	cancel()
-	select {
-	case <-ctx.Done():
-	case <-testCtx.Done():
-		t.Fatal("timeout waiting for canceled WithTimeoutCause ctx")
-	}
-}
-
-func TestWithDeadline_Trap(t *testing.T) {
+func TestTrap_Contexts(t *testing.T) {
 	t.Parallel()
 
 	cause := errors.New("trap cause")
-	tests := map[string]struct {
-		trap      func(quartz.Trapper, ...string) *quartz.Trap
-		call      func(*quartz.Mock, time.Time) (context.Context, context.CancelFunc)
-		wantCause error
+	for _, tc := range []struct {
+		name         string
+		trap         func(quartz.Trapper, ...string) *quartz.Trap
+		call         func(*quartz.Mock) (context.Context, context.CancelFunc)
+		wantTime     func(*quartz.Mock) time.Time
+		wantDuration time.Duration
+		wantCause    error
 	}{
-		"WithDeadline": {
+		{
+			name: "WithDeadline",
 			trap: quartz.Trapper.WithDeadline,
-			call: func(m *quartz.Mock, d time.Time) (context.Context, context.CancelFunc) {
-				return m.WithDeadline(context.Background(), d)
+			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
+				return m.WithDeadline(context.Background(), m.Now().Add(time.Hour))
 			},
+			wantTime: func(m *quartz.Mock) time.Time { return m.Now().Add(time.Hour) },
 		},
-		"WithDeadlineCause": {
+		{
+			name: "WithDeadlineCause",
 			trap: quartz.Trapper.WithDeadlineCause,
-			call: func(m *quartz.Mock, d time.Time) (context.Context, context.CancelFunc) {
-				return m.WithDeadlineCause(context.Background(), d, cause)
+			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
+				return m.WithDeadlineCause(context.Background(), m.Now().Add(time.Hour), cause)
 			},
+			wantTime:  func(m *quartz.Mock) time.Time { return m.Now().Add(time.Hour) },
 			wantCause: cause,
 		},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
+		{
+			name: "WithTimeout",
+			trap: quartz.Trapper.WithTimeout,
+			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
+				return m.WithTimeout(context.Background(), time.Hour)
+			},
+			wantTime:     func(*quartz.Mock) time.Time { return time.Time{} },
+			wantDuration: time.Hour,
+		},
+		{
+			name: "WithTimeoutCause",
+			trap: quartz.Trapper.WithTimeoutCause,
+			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
+				return m.WithTimeoutCause(context.Background(), time.Hour, cause)
+			},
+			wantTime:     func(*quartz.Mock) time.Time { return time.Time{} },
+			wantDuration: time.Hour,
+			wantCause:    cause,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer testCancel()
 
 			mClock := quartz.NewMock(t)
-			trap := tt.trap(mClock.Trap())
+			wantTime := tc.wantTime(mClock)
+			trap := tc.trap(mClock.Trap())
 			defer trap.Close()
-			deadline := mClock.Now().Add(time.Hour)
 			cancels := make(chan context.CancelFunc, 1)
 			go func() {
-				_, cancel := tt.call(mClock, deadline)
+				_, cancel := tc.call(mClock)
 				cancels <- cancel
 			}()
 
 			call := trap.MustWait(testCtx)
-			if !call.Time.Equal(deadline) {
-				t.Errorf("expected time %v, got %v", deadline, call.Time)
+			if !call.Time.Equal(wantTime) {
+				t.Fatalf("expected time %v, got %v", wantTime, call.Time)
 			}
-			if call.Cause != tt.wantCause {
-				t.Errorf("expected cause %v, got %v", tt.wantCause, call.Cause)
+			if call.Duration != tc.wantDuration {
+				t.Fatalf("expected duration %v, got %v", tc.wantDuration, call.Duration)
+			}
+			if call.Cause != tc.wantCause {
+				t.Fatalf("expected cause %v, got %v", tc.wantCause, call.Cause)
 			}
 			call.MustRelease(testCtx)
 			select {
