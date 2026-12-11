@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,10 +29,12 @@ type TestingT interface {
 // Mock is the testing implementation of Clock.  It tracks a time that monotonically increases
 // during a test, triggering any timers or tickers automatically.
 type Mock struct {
-	tb       TestingT
-	logger   Logger
-	mu       sync.Mutex
-	testOver bool
+	tb             TestingT
+	logger         Logger
+	mu             sync.Mutex
+	testOver       atomic.Bool // set under mu by NewMock's cleanup; may be read without mu
+	pkg            string      // package that called NewMock (foo_test -> foo); read without mu
+	deadlineWarned atomic.Bool // guards single foreign deadline-read warning
 
 	// cur is the current time
 	cur time.Time
@@ -154,6 +159,104 @@ func (m *Mock) Until(t time.Time, tags ...string) time.Duration {
 	return t.Sub(m.cur)
 }
 
+func (m *Mock) WithDeadline(parent context.Context, d time.Time, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithDeadline, tags, withTime(d))
+	return m.newMockCtx(parent, c, nil, func() time.Time { return d })
+}
+
+func (m *Mock) WithDeadlineCause(parent context.Context, d time.Time, cause error, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithDeadlineCause, tags, withTime(d), withCause(cause))
+	return m.newMockCtx(parent, c, cause, func() time.Time { return d })
+}
+
+func (m *Mock) WithTimeout(parent context.Context, d time.Duration, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithTimeout, tags, withDuration(d))
+	return m.newMockCtx(parent, c, nil, func() time.Time { return m.cur.Add(d) })
+}
+
+func (m *Mock) WithTimeoutCause(parent context.Context, d time.Duration, cause error, tags ...string) (context.Context, context.CancelFunc) {
+	c := newCall(clockFunctionWithTimeoutCause, tags, withDuration(d), withCause(cause))
+	return m.newMockCtx(parent, c, cause, func() time.Time { return m.cur.Add(d) })
+}
+
+// newMockCtx creates a mock context. deadlineLocked runs under m.mu after traps release call.
+func (m *Mock) newMockCtx(parent context.Context, call *apiCall, cause error, deadlineLocked func() time.Time) (context.Context, context.CancelFunc) {
+	dc := newMockDeadlineCtx(m, parent, cause)
+	// Create cancelCtx before scheduling dc or registering cleanup so dc.AfterFunc runs once on a
+	// live dc.
+	cancelCtx, cancelCtxCancel := context.WithCancel(dc)
+	pastDeadline, testOver := m.addDeadlineCtx(dc, call, deadlineLocked)
+	dc.start(pastDeadline, testOver)
+	return &mockCtx{cancelCtx: cancelCtx, deadlineCtx: dc}, func() {
+		dc.cancel(context.Canceled, nil)
+		cancelCtxCancel()
+	}
+}
+
+func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked func() time.Time) (pastDeadline, testOver bool) {
+	m.mu.Lock()
+	m.matchCallLocked(call)
+	dc.deadline = deadlineLocked()
+	pastDeadline = !dc.deadline.After(m.cur)
+	// After NewMock's cleanup has run, a Cleanup registered now may never run, so start cancels dc
+	// at once, as it does past the deadline. Only a dc that start leaves live is scheduled and
+	// registered for cleanup.
+	testOver = m.testOver.Load()
+	if !pastDeadline && !testOver {
+		m.addEventLocked(dc)
+		m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
+	}
+	close(call.complete)
+	m.mu.Unlock()
+	return pastDeadline, testOver
+}
+
+// checkDoneContexts cancels contexts whose parents are done so they do not block Advance or Peek.
+func (m *Mock) checkDoneContexts() {
+	m.mu.Lock()
+	var ctxs []*mockDeadlineCtx
+	for _, e := range m.all {
+		if dc, ok := e.(*mockDeadlineCtx); ok {
+			ctxs = append(ctxs, dc)
+		}
+	}
+	m.mu.Unlock()
+	for _, dc := range ctxs {
+		dc.checkParent()
+	}
+}
+
+// warnForeignDeadlineRead logs one warning per Mock via m.tb (bypassing WithLogger) on the first
+// Deadline read from outside m.pkg and quartz. Must be called directly from mockCtx.Deadline with
+// no locks held.
+func (m *Mock) warnForeignDeadlineRead(d time.Time) {
+	if m.deadlineWarned.Load() {
+		return
+	}
+	reader := callerFunc(1) // skip mockCtx.Deadline
+	if funcPackage(reader) == m.pkg || strings.HasPrefix(reader, quartzPkgPrefix) {
+		return
+	}
+	// Claim before logging so a Logf that reads a mock deadline cannot recurse into logging again.
+	if !m.deadlineWarned.CompareAndSwap(false, true) {
+		return
+	}
+	var via string
+	if f, ok := callerInPackage(2, m.pkg); ok { // skip mockCtx.Deadline and reader
+		via = fmt.Sprintf(", reached through %s (%s:%d),",
+			f.Function, filepath.Base(f.File), f.Line)
+	}
+	// Best-effort guard: a read racing test exit can still hit testing.T.Logf after all parent
+	// tests finish, which panics, since cleanup does not wait for an in-flight warning.
+	if m.testOver.Load() {
+		return
+	}
+	m.tb.Logf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
+		"time (%s), so code that compares it with time.Now sees it as already past. Keep mock "+
+		"contexts inside the code under test, and pass a context from the context package across "+
+		"package boundaries.", reader, via, d)
+}
+
 func (m *Mock) addEventLocked(e event) {
 	m.all = append(m.all, e)
 	m.recomputeNextLocked()
@@ -205,7 +308,7 @@ func (m *Mock) matchCallLocked(c *apiCall) {
 			traps = append(traps, t)
 		}
 	}
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - %s call, matched %d traps", c, len(traps))
 	}
 	if len(traps) == 0 {
@@ -270,8 +373,9 @@ func (w AdvanceWaiter) Done() <-chan struct{} {
 func (m *Mock) Advance(d time.Duration) AdvanceWaiter {
 	m.tb.Helper()
 	w := AdvanceWaiter{tb: m.tb, ch: make(chan struct{})}
+	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Advance(%s)", d)
 	}
 	fin := m.cur.Add(d)
@@ -320,8 +424,9 @@ func (m *Mock) advanceLocked(w AdvanceWaiter) {
 func (m *Mock) Set(t time.Time) AdvanceWaiter {
 	m.tb.Helper()
 	w := AdvanceWaiter{tb: m.tb, ch: make(chan struct{})}
+	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Set(%s)", t)
 	}
 	if t.Before(m.cur) {
@@ -359,8 +464,9 @@ func (m *Mock) Set(t time.Time) AdvanceWaiter {
 // none scheduled.  It returns the duration the clock was advanced and a waiter that can be used to
 // wait for the timer/tick event(s) to finish.
 func (m *Mock) AdvanceNext() (time.Duration, AdvanceWaiter) {
+	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - AdvanceNext()")
 	}
 	m.tb.Helper()
@@ -381,6 +487,7 @@ func (m *Mock) AdvanceNext() (time.Duration, AdvanceWaiter) {
 // true, or, if there are no running tickers or timers, it returns zero and
 // false.
 func (m *Mock) Peek() (d time.Duration, ok bool) {
+	m.checkDoneContexts()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.nextTime.IsZero() {
@@ -444,6 +551,22 @@ func (t Trapper) Until(tags ...string) *Trap {
 	return t.mock.newTrap(clockFunctionUntil, tags)
 }
 
+func (t Trapper) WithDeadline(tags ...string) *Trap {
+	return t.mock.newTrap(clockFunctionWithDeadline, tags)
+}
+
+func (t Trapper) WithDeadlineCause(tags ...string) *Trap {
+	return t.mock.newTrap(clockFunctionWithDeadlineCause, tags)
+}
+
+func (t Trapper) WithTimeout(tags ...string) *Trap {
+	return t.mock.newTrap(clockFunctionWithTimeout, tags)
+}
+
+func (t Trapper) WithTimeoutCause(tags ...string) *Trap {
+	return t.mock.newTrap(clockFunctionWithTimeoutCause, tags)
+}
+
 func (m *Mock) Trap() Trapper {
 	return Trapper{m}
 }
@@ -451,7 +574,7 @@ func (m *Mock) Trap() Trapper {
 func (m *Mock) newTrap(fn clockFunction, tags []string) *Trap {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Trap %s(..., %v)", fn, tags)
 	}
 	tr := &Trap{
@@ -465,7 +588,8 @@ func (m *Mock) newTrap(fn clockFunction, tags []string) *Trap {
 	return tr
 }
 
-// WithLogger replaces the default testing logger with a custom one.
+// WithLogger replaces the default testing logger with a custom one. The warning about a mock
+// deadline read from another package still goes to the TestingT.
 //
 // This can be used to discard log messages with:
 //
@@ -489,11 +613,12 @@ func NewMock(tb TestingT) *Mock {
 		tb:     tb,
 		logger: tb,
 		cur:    cur,
+		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.testOver = true
+		m.testOver.Store(true)
 		m.logger.Logf("Mock Clock - test cleanup; will no longer log clock events")
 	})
 	return m
@@ -561,12 +686,14 @@ func (m *mockTickerFunc) exitLocked(err error) {
 
 func (m *mockTickerFunc) waitForCtx() {
 	<-m.ctx.Done()
+	// Read Err before taking mock.mu so it cannot re-enter mock.mu if m.ctx is a mock context.
+	err := m.ctx.Err()
 	m.mock.mu.Lock()
 	defer m.mock.mu.Unlock()
 	for m.inProgress {
 		m.cond.Wait()
 	}
-	m.exitLocked(m.ctx.Err())
+	m.exitLocked(err)
 }
 
 func (m *mockTickerFunc) Wait(tags ...string) error {
@@ -598,6 +725,10 @@ const (
 	clockFunctionNow
 	clockFunctionSince
 	clockFunctionUntil
+	clockFunctionWithDeadline
+	clockFunctionWithDeadlineCause
+	clockFunctionWithTimeout
+	clockFunctionWithTimeoutCause
 )
 
 func (c clockFunction) String() string {
@@ -626,6 +757,14 @@ func (c clockFunction) String() string {
 		return "Since"
 	case clockFunctionUntil:
 		return "Until"
+	case clockFunctionWithDeadline:
+		return "WithDeadline"
+	case clockFunctionWithDeadlineCause:
+		return "WithDeadlineCause"
+	case clockFunctionWithTimeout:
+		return "WithTimeout"
+	case clockFunctionWithTimeoutCause:
+		return "WithTimeoutCause"
 	default:
 		return fmt.Sprintf("Unknown clockFunction(%d)", c)
 	}
@@ -637,11 +776,13 @@ type callArg func(c *apiCall)
 type apiCall struct {
 	Time     time.Time
 	Duration time.Duration
+	Cause    error
 	Tags     []string
 
-	fn       clockFunction
-	releases sync.WaitGroup
-	complete chan struct{}
+	fn        clockFunction
+	causeText string // Cause formatted by withCause
+	releases  sync.WaitGroup
+	complete  chan struct{}
 }
 
 func (a *apiCall) String() string {
@@ -670,6 +811,14 @@ func (a *apiCall) String() string {
 		return fmt.Sprintf("Since(%s, %v)", a.Time, a.Tags)
 	case clockFunctionUntil:
 		return fmt.Sprintf("Until(%s, %v)", a.Time, a.Tags)
+	case clockFunctionWithDeadline:
+		return fmt.Sprintf("WithDeadline(<ctx>, %s, %v)", a.Time, a.Tags)
+	case clockFunctionWithDeadlineCause:
+		return fmt.Sprintf("WithDeadlineCause(<ctx>, %s, cause=%s, %v)", a.Time, a.causeText, a.Tags)
+	case clockFunctionWithTimeout:
+		return fmt.Sprintf("WithTimeout(<ctx>, %s, %v)", a.Duration, a.Tags)
+	case clockFunctionWithTimeoutCause:
+		return fmt.Sprintf("WithTimeoutCause(<ctx>, %s, cause=%s, %v)", a.Duration, a.causeText, a.Tags)
 	default:
 		return fmt.Sprintf("Unknown clockFunction(%d)", a.fn)
 	}
@@ -679,6 +828,7 @@ func (a *apiCall) String() string {
 type Call struct {
 	Time     time.Time
 	Duration time.Duration
+	Cause    error // Cause passed to a cause variant, if applicable.
 	Tags     []string
 
 	tb      TestingT
@@ -724,6 +874,15 @@ func withTime(t time.Time) callArg {
 func withDuration(d time.Duration) callArg {
 	return func(c *apiCall) {
 		c.Duration = d
+	}
+}
+
+// withCause formats err before Mock.mu is acquired, since Logger formats the call under Mock.mu
+// and err.Error may call the Mock.
+func withCause(err error) callArg {
+	return func(c *apiCall) {
+		c.Cause = err
+		c.causeText = fmt.Sprint(err)
 	}
 }
 
@@ -814,6 +973,7 @@ func (t *Trap) Wait(ctx context.Context) (*Call, error) {
 		c := &Call{
 			Time:     a.Time,
 			Duration: a.Duration,
+			Cause:    a.Cause,
 			Tags:     a.Tags,
 			apiCall:  a,
 			trap:     t,

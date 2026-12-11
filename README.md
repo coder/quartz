@@ -312,6 +312,74 @@ gotBaz := <-baz // ?? never trapped, so races with Advance()
 Tags appear as an optional suffix on all `Clock` methods (type `...string`) and are ignored entirely
 by the real clock. They also appear on all methods on returned timers and tickers.
 
+### Contexts
+
+`Clock` provides `WithDeadline`, `WithDeadlineCause`, `WithTimeout`, and `WithTimeoutCause` methods
+that mirror the standard `context` package. With a `*Mock`, contexts created through the clock
+expire on mock time:
+
+```go
+ctx, cancel := mClock.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+
+mClock.Advance(30 * time.Second).MustWait(testCtx)
+if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	t.Fatal("expected deadline exceeded")
+}
+```
+
+The context is also done when its parent is, including when a parent from `context.WithDeadline` or
+`context.WithTimeout` reaches its deadline in wall time.
+
+When `cancel()` returns, or `Advance(...).MustWait()` returns after the clock reaches the deadline,
+the context is done, and so are the contexts derived from it, so the test can check them right away.
+The exceptions are a context from `context.WithoutCancel`, which is never canceled, and a context
+derived through a `Context` type with its own `Done` channel, which the `context` package cancels on
+another goroutine.
+
+When a cancellation starts at a parent from the `context` package, for example through its cancel
+function or its wall-clock deadline, `ctx.Err()` reports it at once, but contexts derived from `ctx`
+are canceled a moment later on another goroutine, and a `ctx.Done()` channel obtained earlier closes
+only then. Wait on the derived context's `Done()` or on that earlier channel instead of checking the
+derived context's `Err()`:
+
+```go
+parent, cancelParent := context.WithCancel(context.Background())
+ctx, cancel := mClock.WithTimeout(parent, time.Minute)
+defer cancel()
+child, cancelChild := context.WithCancel(ctx)
+defer cancelChild()
+
+cancelParent()
+select {
+case <-child.Done():
+case <-testCtx.Done():
+	t.Fatal("timed out waiting for the derived context")
+}
+```
+
+Contexts still live when the test ends are canceled with cause `quartz.ErrMockClockTestEnded`, and
+contexts created after the test ended are returned already canceled with that cause.
+
+Call the returned cancel function as you would for `context.WithTimeout`. It is idempotent and
+removes the pending mock event. Cause variants preserve the cause for `context.Cause`.
+
+#### Keep mock contexts inside the code under test
+
+With a `*Mock`, `ctx.Deadline()` returns mock time, or the parent's deadline if earlier, just as
+`context.WithDeadline` does. Code that compares deadlines against `time.Now()` treats mock time as
+wall time: `net.Dialer` fails at once with `i/o timeout`, while `http.Client.Timeout` and a nested
+`context.WithTimeout` follow the mock deadline instead of their own timeout. Keep mock contexts
+inside the code under test and pass other packages a context from the `context` package. The `*Mock`
+logs one warning (in test output, like other `t.Logf` output) at the first `Deadline` read from a
+package other than the one that called `NewMock`, where `foo` and `foo_test` count as one.
+
+Pass a plain context from the `context` package (such as one with a test-wide timeout) to Quartz's
+own waits (`AdvanceWaiter.Wait`/`MustWait`, `Trap.Wait`/`MustWait`, `Call.Release`/`MustRelease`).
+A mock context expires only when the `*Mock` advances or when a wall-clock parent expires, so by
+itself it will not bound a blocked wait in wall time, and an `Advance` that expires the mock context
+fails that same wait.
+
 ## Recommended Patterns
 
 ### Options

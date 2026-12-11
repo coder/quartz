@@ -35,6 +35,33 @@ type Clock interface {
 	Since(t time.Time, tags ...string) time.Duration
 	// Until returns the duration until t. It is shorthand for t.Sub(Clock.Now()).
 	Until(t time.Time, tags ...string) time.Duration
+
+	// WithDeadline returns a copy of parent that expires when this Clock reaches d. When it
+	// expires, Err satisfies errors.Is(err, context.DeadlineExceeded). The copy is also done when
+	// parent is, including when a parent from the context package reaches its deadline in wall
+	// time. The returned cancel function is idempotent and must be called.
+	//
+	// With a Mock, ctx.Deadline() returns d in mock time, or parent's deadline if earlier. Keep
+	// mock contexts out of code that compares deadlines with time.Now (such as net.Dialer or
+	// http.Client), and pass other packages a context from the context package. The Mock logs one
+	// warning to test output at the first Deadline read from another package (foo_test is foo).
+	//
+	// With a Mock, by the time cancel returns, or Advance(...).MustWait() returns after the clock
+	// reaches d, the context is done, and so are the contexts derived from it, except those from
+	// context.WithoutCancel and those derived through a Context type with its own Done channel.
+	// When a parent from the context package cancels the context, the contexts derived from it are
+	// canceled on another goroutine, so wait on their Done channels.
+	WithDeadline(parent context.Context, d time.Time, tags ...string) (context.Context, context.CancelFunc)
+
+	// WithDeadlineCause is like WithDeadline and records cause when this Clock reaches d.
+	WithDeadlineCause(parent context.Context, d time.Time, cause error, tags ...string) (context.Context, context.CancelFunc)
+
+	// WithTimeout returns a copy of parent that expires after d on this Clock. It is shorthand for
+	// WithDeadline(parent, Clock.Now().Add(d)).
+	WithTimeout(parent context.Context, d time.Duration, tags ...string) (context.Context, context.CancelFunc)
+
+	// WithTimeoutCause is like WithTimeout and records cause when this Clock reaches the timeout.
+	WithTimeoutCause(parent context.Context, d time.Duration, cause error, tags ...string) (context.Context, context.CancelFunc)
 }
 
 // Waiter can be waited on for an error.
