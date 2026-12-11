@@ -362,6 +362,19 @@ func TestWithTimeout_FiresOnAdvance(t *testing.T) {
 			},
 			wantCause: deadlineCause,
 		},
+		"WithDeadline": {
+			newCtx: func(mClock *quartz.Mock) (context.Context, context.CancelFunc) {
+				return mClock.WithDeadline(context.Background(), mClock.Now().Add(time.Second))
+			},
+			wantCause: context.DeadlineExceeded,
+		},
+		"WithDeadlineCause": {
+			newCtx: func(mClock *quartz.Mock) (context.Context, context.CancelFunc) {
+				d := mClock.Now().Add(time.Second)
+				return mClock.WithDeadlineCause(context.Background(), d, deadlineCause)
+			},
+			wantCause: deadlineCause,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
