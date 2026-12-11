@@ -679,7 +679,8 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 				mu.Unlock()
 			}
 			if tt.createDuringExpiry {
-				layers := make([]context.Context, 500)
+				// Canceling this many layers holds the window open while workers create contexts.
+				layers := make([]context.Context, 2000)
 				for i := range layers {
 					layers[i] = tt.layer(t, ctx)
 				}
@@ -689,8 +690,14 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 					close(stop)
 					wg.Wait()
 				}()
+				// Each worker creates one context before the expiry, so there is always one to
+				// check, and the rest during it. Creating more before the expiry would keep it
+				// running past the window.
+				var started sync.WaitGroup
+				expiring := make(chan struct{})
 				for g := range 4 {
 					wg.Add(1)
+					started.Add(1)
 					go func() {
 						defer wg.Done()
 						for i := g; ; i += 4 {
@@ -702,9 +709,15 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 							nested, nestedCancel := mClock.WithTimeout(layers[i%len(layers)], time.Hour)
 							t.Cleanup(nestedCancel)
 							derive(nested)
+							if i == g {
+								started.Done()
+								<-expiring
+							}
 						}
 					}()
 				}
+				started.Wait()
+				close(expiring)
 			} else {
 				for range 20 {
 					parent := tt.layer(t, ctx)
@@ -729,6 +742,9 @@ func TestWithTimeout_WaitsForMockContextsBeingCanceled(t *testing.T) {
 			}
 			mu.Unlock()
 			w.MustWait(testCtx)
+			if checked == 0 {
+				t.Fatal("no derived contexts to check")
+			}
 			if live > 0 {
 				t.Fatalf("%d of %d derived contexts lacked DeadlineExceeded or the deadline cause",
 					live, checked)
