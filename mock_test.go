@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1122,7 +1123,8 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
 		t.Run(d.String(), func(t *testing.T) {
 			mClock := quartz.NewMock(t)
-			ctx, cancel := mClock.WithTimeout(context.Background(), d)
+			parent := newCountingParent(t)
+			ctx, cancel := mClock.WithTimeout(parent, d)
 			defer cancel()
 
 			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1130,6 +1132,9 @@ func TestWithTimeout_PastDeadline(t *testing.T) {
 			}
 			if d, ok := mClock.Peek(); ok {
 				t.Fatalf("expected no pending events, got Peek()=%s", d)
+			}
+			if n := parent.afterFuncs.Load(); n != 0 {
+				t.Fatalf("expected no AfterFunc calls on the parent, got %d", n)
 			}
 		})
 	}
@@ -1145,8 +1150,12 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			t.Run("Inner", func(t *testing.T) {
 				mClock = quartz.NewMock(t)
 			})
-			ctx, cancel := mClock.WithTimeout(context.Background(), time.Hour)
+			parent := newCountingParent(t)
+			ctx, cancel := mClock.WithTimeout(parent, time.Hour)
 			defer cancel()
+			if n := parent.afterFuncs.Load(); n != 0 {
+				t.Errorf("expected no AfterFunc calls on the parent, got %d", n)
+			}
 			return ctx.Err(), context.Cause(ctx)
 		},
 		// Cleanups run LIFO, so this cleanup runs after NewMock's cleanup.
@@ -1196,6 +1205,26 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// countingParent is a live parent that hides its cancelCtx from Value, so contexts derived from it
+// register through AfterFunc, which counts the calls.
+type countingParent struct {
+	context.Context
+	afterFuncs atomic.Int32
+}
+
+func newCountingParent(t *testing.T) *countingParent {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &countingParent{Context: ctx}
+}
+
+func (*countingParent) Value(any) any { return nil }
+
+func (p *countingParent) AfterFunc(f func()) func() bool {
+	p.afterFuncs.Add(1)
+	return context.AfterFunc(p.Context, f)
 }
 
 // deadlineHookParent calls onDeadline when its deadline is read.

@@ -63,8 +63,11 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 
 	if testOver {
 		dc.cancel(context.Canceled, ErrMockClockTestEnded)
-	} else if pastDeadline {
+		return
+	}
+	if pastDeadline {
 		dc.cancel(context.DeadlineExceeded, dc.cause)
+		return
 	}
 	done := parent.Done()
 	if done == nil {
@@ -96,12 +99,14 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 		dc.checkParent()
 	}
 	dc.mock.mu.Lock()
-	dc.stopParent = stop
-	canceled := dc.err != nil
-	dc.mock.mu.Unlock()
-	if canceled {
+	if dc.err != nil {
+		// cancelTree has already read stopParent, so stop here instead of storing it.
+		dc.mock.mu.Unlock()
 		stop()
+		return
 	}
+	dc.stopParent = stop
+	dc.mock.mu.Unlock()
 }
 
 // AfterFunc lets context.WithCancel in Mock.newMockCtx attach mockCtx's cancelCtx to dc without a
