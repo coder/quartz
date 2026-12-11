@@ -38,7 +38,7 @@ type mockDeadlineCtx struct {
 	err        error
 	done       chan struct{}
 	children   []*mockDeadlineCtx
-	stopParent func() bool
+	stopParent func()
 }
 
 func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadlineCtx {
@@ -73,7 +73,7 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	if done == nil {
 		return // parent is never canceled
 	}
-	var stop func() bool
+	var stop func()
 	registered := true
 	// Attach directly to the nearest mock ancestor for synchronous cancellation. If Done differs
 	// (e.g. an intervening context.WithCancel), also watch parent.
@@ -82,15 +82,18 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	case ok && done == p.cancelCtx.Done():
 		stop, registered = p.deadlineCtx.registerChild(dc)
 	case ok:
-		var stopChild func() bool
+		var stopChild func()
 		stopChild, registered = p.deadlineCtx.registerChild(dc)
 		stopAfterFunc := context.AfterFunc(parent, dc.checkParent)
-		stop = func() bool {
-			stopped := stopChild()
-			return stopAfterFunc() || stopped
+		stop = func() {
+			if stopChild != nil {
+				stopChild()
+			}
+			_ = stopAfterFunc()
 		}
 	default:
-		stop = context.AfterFunc(parent, dc.checkParent)
+		stopAfterFunc := context.AfterFunc(parent, dc.checkParent)
+		stop = func() { _ = stopAfterFunc() }
 	}
 	if !registered {
 		// p's cancellation has started; wait for it to cancel any layers between p and dc, then
@@ -102,7 +105,9 @@ func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
 	if dc.err != nil {
 		// cancelTree has already read stopParent, so stop here instead of storing it.
 		dc.mock.mu.Unlock()
-		stop()
+		if stop != nil {
+			stop()
+		}
 		return
 	}
 	dc.stopParent = stop
@@ -117,24 +122,21 @@ func (dc *mockDeadlineCtx) AfterFunc(f func()) (stop func() bool) {
 	return func() bool { return false }
 }
 
-// registerChild tracks a mock descendant so dc cancels it synchronously. It returns ok == false if
+// registerChild tracks a mock descendant so dc cancels it synchronously. It returns nil, false if
 // dc is already canceled.
-func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func() bool, ok bool) {
+func (dc *mockDeadlineCtx) registerChild(child *mockDeadlineCtx) (stop func(), ok bool) {
 	dc.mock.mu.Lock()
 	defer dc.mock.mu.Unlock()
 	if dc.err != nil {
-		return func() bool { return false }, false
+		return nil, false
 	}
 	dc.children = append(dc.children, child)
-	return func() bool {
+	return func() {
 		dc.mock.mu.Lock()
 		defer dc.mock.mu.Unlock()
-		i := slices.Index(dc.children, child)
-		if i < 0 {
-			return false
+		if i := slices.Index(dc.children, child); i >= 0 {
+			dc.children = slices.Delete(dc.children, i, i+1)
 		}
-		dc.children = slices.Delete(dc.children, i, i+1)
-		return true
 	}, true
 }
 
@@ -235,7 +237,7 @@ func (dc *mockDeadlineCtx) cancel(err, cause error) {
 	if perr := dc.parent.Err(); perr != nil {
 		err, cause = perr, context.Cause(dc.parent)
 	}
-	var stops []func() bool
+	var stops []func()
 	dc.cancelTree(err, cause, &stops)
 	for _, stop := range stops {
 		stop()
@@ -245,7 +247,7 @@ func (dc *mockDeadlineCtx) cancel(err, cause error) {
 // cancelTree cancels dc, cancelCtx, and dc's mock descendants once; concurrent callers wait for
 // that work to finish. Parent stop functions are appended to stops for the caller to run afterward
 // so a slow parent cannot delay other callers.
-func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func() bool) {
+func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func()) {
 	dc.cancelOnce.Do(func() {
 		if cause == nil {
 			cause = err
