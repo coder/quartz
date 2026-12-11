@@ -686,7 +686,7 @@ func (m *mockTickerFunc) exitLocked(err error) {
 
 func (m *mockTickerFunc) waitForCtx() {
 	<-m.ctx.Done()
-	// Read before taking mock.mu: a mock context's Err may cancel it, which takes mock.mu.
+	// Read Err before taking mock.mu so it cannot re-enter mock.mu if m.ctx is a mock context.
 	err := m.ctx.Err()
 	m.mock.mu.Lock()
 	defer m.mock.mu.Unlock()
