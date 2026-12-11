@@ -1268,7 +1268,9 @@ func TestWithTimeout_CancelRace(t *testing.T) {
 
 	go func() {
 		<-start
-		mClock.Advance(time.Second).MustWait(testCtx)
+		if err := mClock.Advance(time.Second).Wait(testCtx); err != nil {
+			t.Errorf("waiting for Advance: %v", err)
+		}
 		done <- struct{}{}
 	}()
 	go func() {
