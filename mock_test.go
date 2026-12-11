@@ -1387,6 +1387,63 @@ func TestWithTimeout_Trap(t *testing.T) {
 	}
 }
 
+func TestWithDeadline_Trap(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("trap cause")
+	tests := map[string]struct {
+		trap      func(quartz.Trapper, ...string) *quartz.Trap
+		call      func(*quartz.Mock, time.Time) (context.Context, context.CancelFunc)
+		wantCause error
+	}{
+		"WithDeadline": {
+			trap: quartz.Trapper.WithDeadline,
+			call: func(m *quartz.Mock, d time.Time) (context.Context, context.CancelFunc) {
+				return m.WithDeadline(context.Background(), d)
+			},
+		},
+		"WithDeadlineCause": {
+			trap: quartz.Trapper.WithDeadlineCause,
+			call: func(m *quartz.Mock, d time.Time) (context.Context, context.CancelFunc) {
+				return m.WithDeadlineCause(context.Background(), d, cause)
+			},
+			wantCause: cause,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer testCancel()
+
+			mClock := quartz.NewMock(t)
+			trap := tt.trap(mClock.Trap())
+			defer trap.Close()
+			deadline := mClock.Now().Add(time.Hour)
+			cancels := make(chan context.CancelFunc, 1)
+			go func() {
+				_, cancel := tt.call(mClock, deadline)
+				cancels <- cancel
+			}()
+
+			call := trap.MustWait(testCtx)
+			if !call.Time.Equal(deadline) {
+				t.Errorf("expected time %v, got %v", deadline, call.Time)
+			}
+			if call.Cause != tt.wantCause {
+				t.Errorf("expected cause %v, got %v", tt.wantCause, call.Cause)
+			}
+			call.MustRelease(testCtx)
+			select {
+			case cancel := <-cancels:
+				cancel()
+			case <-testCtx.Done():
+				t.Fatal("timeout waiting for the released call to return")
+			}
+		})
+	}
+}
+
 func Test_MultipleTraps(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
