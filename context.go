@@ -8,11 +8,14 @@ import (
 	"time"
 )
 
-// ErrMockClockTestEnded is the context.Cause of a mock context that was still live when the test
-// ended; its Err is context.Canceled. Each context is canceled by a cleanup registered when the
-// context was created, so it is still live in cleanups registered after that, which run first. A
-// context created after the cleanup registered by NewMock has run, in a cleanup registered before
-// NewMock or by a goroutine that outlived the test, is returned already canceled with this cause.
+// ErrMockClockTestEnded is the context.Cause of a mock context that was still live when the
+// TestingT passed to NewMock ran its cleanups; its Err is context.Canceled. Each context is
+// canceled in a cleanup that it registers on that TestingT when it is created. Cleanups run last
+// registered first, so cleanups registered before the context see it canceled, unless they were
+// already running when it was created, and cleanups registered after it see it live. A subtest's
+// cleanups run before its parent's, so they see the context live when that TestingT is the
+// parent's. A context created after the cleanup registered by NewMock has run is returned already
+// canceled with this cause.
 var ErrMockClockTestEnded = errors.New("quartz: mock clock test ended")
 
 // mockDeadlineCtx is the internal mock-clock context and scheduled event. It is wrapped in a stdlib
@@ -34,17 +37,22 @@ type mockDeadlineCtx struct {
 
 	// cancelOnce runs cancelTree's work once; concurrent callers wait for it.
 	cancelOnce sync.Once
-	// Guarded by mock.mu. err is set before done closes and read without mock.mu after.
+	// Guarded by mock.mu, as is testEndRef.dc. err is set before done closes and read without
+	// mock.mu after.
 	err        error
 	done       chan struct{}
 	children   []*mockDeadlineCtx
 	stopParent func()
+	testEndRef *mockDeadlineCtxRef
 }
+
+// mockDeadlineCtxRef refers to a mock context until cancel clears it.
+type mockDeadlineCtxRef struct{ dc *mockDeadlineCtx }
 
 func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadlineCtx {
 	// Detach causeCtx from parent's cancellation so only cancel() sets the cause.
 	causeCtx, causeCancel := context.WithCancelCause(context.WithoutCancel(parent))
-	return &mockDeadlineCtx{
+	dc := &mockDeadlineCtx{
 		parent:      parent,
 		causeCtx:    causeCtx,
 		causeCancel: causeCancel,
@@ -52,6 +60,8 @@ func newMockDeadlineCtx(m *Mock, parent context.Context, cause error) *mockDeadl
 		mock:        m,
 		done:        make(chan struct{}),
 	}
+	dc.testEndRef = &mockDeadlineCtxRef{dc: dc}
+	return dc
 }
 
 func (dc *mockDeadlineCtx) start(pastDeadline, testOver bool) {
@@ -254,6 +264,7 @@ func (dc *mockDeadlineCtx) cancelTree(err, cause error, stops *[]func()) {
 		}
 		dc.mock.mu.Lock()
 		dc.err = err
+		dc.testEndRef.dc = nil
 		dc.mock.removeEventLocked(dc)
 		dc.causeCancel(cause)
 		close(dc.done)

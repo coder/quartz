@@ -204,7 +204,19 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	testOver = m.testOver.Load()
 	if !pastDeadline && !testOver {
 		m.addEventLocked(dc)
-		m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
+		// Each context registers its own cleanup so it is canceled before the cleanups registered
+		// before it that have not started yet (see ErrMockClockTestEnded). The cleanup holds only
+		// the ref, which cancel clears, so a done context is not kept reachable until the test
+		// ends.
+		ref := dc.testEndRef
+		m.tb.Cleanup(func() {
+			m.mu.Lock()
+			live := ref.dc
+			m.mu.Unlock()
+			if live != nil {
+				live.cancel(context.Canceled, ErrMockClockTestEnded)
+			}
+		})
 	}
 	close(call.complete)
 	m.mu.Unlock()
@@ -295,7 +307,8 @@ func (m *Mock) removeEventLocked(e event) {
 	defer m.recomputeNextLocked()
 	for i := range m.all {
 		if m.all[i] == e {
-			m.all = append(m.all[:i], m.all[i+1:]...)
+			// slices.Delete zeroes the vacated slot, so the backing array stops referencing e.
+			m.all = slices.Delete(m.all, i, i+1)
 			return
 		}
 	}
