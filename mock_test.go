@@ -1307,7 +1307,7 @@ func TestTrap_Contexts(t *testing.T) {
 		},
 		{
 			name: "WithDeadlineCause",
-			trap: quartz.Trapper.WithDeadlineCause,
+			trap: quartz.Trapper.WithDeadline,
 			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
 				return m.WithDeadlineCause(context.Background(), m.Now().Add(time.Hour), cause)
 			},
@@ -1325,7 +1325,7 @@ func TestTrap_Contexts(t *testing.T) {
 		},
 		{
 			name: "WithTimeoutCause",
-			trap: quartz.Trapper.WithTimeoutCause,
+			trap: quartz.Trapper.WithTimeout,
 			call: func(m *quartz.Mock) (context.Context, context.CancelFunc) {
 				return m.WithTimeoutCause(context.Background(), time.Hour, cause)
 			},

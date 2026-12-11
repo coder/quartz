@@ -328,6 +328,11 @@ if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 }
 ```
 
+`mClock.Trap().WithTimeout()` traps `WithTimeout` and `WithTimeoutCause` calls, and
+`mClock.Trap().WithDeadline()` traps `WithDeadline` and `WithDeadlineCause` calls, so a test keeps
+working if the code switches variants. The trapped call's `Cause` field holds the cause passed to a
+cause variant.
+
 The context is also done when its parent is, including when a parent from `context.WithDeadline` or
 `context.WithTimeout` reaches its deadline in wall time.
 
