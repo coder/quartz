@@ -32,10 +32,9 @@ type Mock struct {
 	tb             TestingT
 	logger         Logger
 	mu             sync.Mutex
-	testOver       bool
+	testOver       atomic.Bool // set under mu by NewMock's cleanup; may be read without mu
 	pkg            string      // package that called NewMock (foo_test -> foo); read without mu
 	deadlineWarned atomic.Bool // guards single foreign deadline-read warning
-	testEnded      atomic.Bool // set by NewMock's cleanup; read without mu
 
 	// cur is the current time
 	cur time.Time
@@ -202,7 +201,7 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	// After NewMock's cleanup has run, a Cleanup registered now may never run, so start cancels dc
 	// at once, as it does past the deadline. Only a dc that start leaves live is scheduled and
 	// registered for cleanup.
-	testOver = m.testOver
+	testOver = m.testOver.Load()
 	if !pastDeadline && !testOver {
 		m.addEventLocked(dc)
 		m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
@@ -249,7 +248,7 @@ func (m *Mock) warnForeignDeadlineRead(d time.Time) {
 	}
 	// Best-effort guard: a read racing test exit can still hit testing.T.Logf after all parent
 	// tests finish, which panics, since cleanup does not wait for an in-flight warning.
-	if m.testEnded.Load() {
+	if m.testOver.Load() {
 		return
 	}
 	m.tb.Logf("Mock Clock - %s%s read the deadline of a mock context. The deadline is mock "+
@@ -309,7 +308,7 @@ func (m *Mock) matchCallLocked(c *apiCall) {
 			traps = append(traps, t)
 		}
 	}
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - %s call, matched %d traps", c, len(traps))
 	}
 	if len(traps) == 0 {
@@ -376,7 +375,7 @@ func (m *Mock) Advance(d time.Duration) AdvanceWaiter {
 	w := AdvanceWaiter{tb: m.tb, ch: make(chan struct{})}
 	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Advance(%s)", d)
 	}
 	fin := m.cur.Add(d)
@@ -427,7 +426,7 @@ func (m *Mock) Set(t time.Time) AdvanceWaiter {
 	w := AdvanceWaiter{tb: m.tb, ch: make(chan struct{})}
 	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Set(%s)", t)
 	}
 	if t.Before(m.cur) {
@@ -467,7 +466,7 @@ func (m *Mock) Set(t time.Time) AdvanceWaiter {
 func (m *Mock) AdvanceNext() (time.Duration, AdvanceWaiter) {
 	m.checkDoneContexts()
 	m.mu.Lock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - AdvanceNext()")
 	}
 	m.tb.Helper()
@@ -575,7 +574,7 @@ func (m *Mock) Trap() Trapper {
 func (m *Mock) newTrap(fn clockFunction, tags []string) *Trap {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.testOver {
+	if !m.testOver.Load() {
 		m.logger.Logf("Mock Clock - Trap %s(..., %v)", fn, tags)
 	}
 	tr := &Trap{
@@ -617,10 +616,9 @@ func NewMock(tb TestingT) *Mock {
 		pkg:    funcPackage(callerFunc(0)),
 	}
 	tb.Cleanup(func() {
-		m.testEnded.Store(true)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.testOver = true
+		m.testOver.Store(true)
 		m.logger.Logf("Mock Clock - test cleanup; will no longer log clock events")
 	})
 	return m
