@@ -1162,6 +1162,27 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			})
 			return err, cause
 		},
+		// Peek and Advance run while WithTimeout reads the parent's deadline, after the context is
+		// recorded and before it is canceled, so they would see it if it were scheduled.
+		"AfterTestMovedDuringCreation": func(t *testing.T) (err, cause error) {
+			testCtx, testCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer testCancel()
+			var mClock *quartz.Mock
+			t.Run("Inner", func(t *testing.T) {
+				mClock = quartz.NewMock(t)
+			})
+			parent := deadlineHookParent{Context: context.Background(), onDeadline: func() {
+				if d, ok := mClock.Peek(); ok {
+					t.Errorf("expected no pending events, got Peek()=%s", d)
+				}
+				if err := mClock.Advance(time.Hour).Wait(testCtx); err != nil {
+					t.Errorf("waiting for Advance: %v", err)
+				}
+			}}
+			ctx, cancel := mClock.WithTimeout(parent, time.Hour)
+			defer cancel()
+			return ctx.Err(), context.Cause(ctx)
+		},
 	}
 	for name, createAfterEnd := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1175,6 +1196,17 @@ func TestWithTimeout_CreatedAfterMockCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deadlineHookParent calls onDeadline when its deadline is read.
+type deadlineHookParent struct {
+	context.Context
+	onDeadline func()
+}
+
+func (p deadlineHookParent) Deadline() (time.Time, bool) {
+	p.onDeadline()
+	return p.Context.Deadline()
 }
 
 func TestWithTimeout_CancelRace(t *testing.T) {

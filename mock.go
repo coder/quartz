@@ -199,13 +199,14 @@ func (m *Mock) addDeadlineCtx(dc *mockDeadlineCtx, call *apiCall, deadlineLocked
 	m.matchCallLocked(call)
 	dc.deadline = deadlineLocked()
 	pastDeadline = !dc.deadline.After(m.cur)
-	// If NewMock's cleanup already ran, the Cleanup registered below may never run, so start
-	// cancels dc immediately when testOver is true.
+	// After NewMock's cleanup has run, a Cleanup registered now may never run, so start cancels dc
+	// at once, as it does past the deadline. Only a dc that start leaves live is scheduled and
+	// registered for cleanup.
 	testOver = m.testOver
-	if !pastDeadline {
+	if !pastDeadline && !testOver {
 		m.addEventLocked(dc)
+		m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
 	}
-	m.tb.Cleanup(func() { dc.cancel(context.Canceled, ErrMockClockTestEnded) })
 	close(call.complete)
 	m.mu.Unlock()
 	return pastDeadline, testOver
